@@ -4,7 +4,9 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
+import com.example.data.model.LockReason
 import com.example.data.model.PinVerifyResult
+import com.example.data.model.WatchMode
 import com.example.data.repository.WatchGuardRepository
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -166,12 +168,19 @@ class TvRemoteServer(
                     200 to buildStatusJson()
                 }
                 method == "GET" && path == "/api/report" -> {
+                    val token = headers["x-kidshield-token"].orEmpty()
                     val pin = headers["x-kidshield-pin"].orEmpty()
-                    when (val verify = repository.verifyPin(pin)) {
-                        is PinVerifyResult.Success -> 200 to buildReportJson()
-                        is PinVerifyResult.Cooldown -> 429 to errorJson("Đang tạm khóa ${verify.secondsRemaining}s do nhập sai nhiều lần")
-                        PinVerifyResult.NotConfigured -> 400 to errorJson("TV chưa thiết lập mã PIN 8 số")
-                        is PinVerifyResult.WrongPin -> 401 to errorJson("Sai mã PIN 8 số (còn ${verify.remainingAttemptsBeforeCooldown} lần)")
+                    val authorizedByToken = !repository.guardState.value.requirePinForPairedPhone &&
+                        repository.isValidPairToken(token)
+                    if (authorizedByToken) {
+                        200 to buildReportJson()
+                    } else {
+                        when (val verify = repository.verifyPin(pin)) {
+                            is PinVerifyResult.Success -> 200 to buildReportJson()
+                            is PinVerifyResult.Cooldown -> 429 to errorJson("Đang tạm khóa ${verify.secondsRemaining}s do nhập sai nhiều lần")
+                            PinVerifyResult.NotConfigured -> 400 to errorJson("TV chưa thiết lập mã PIN 8 số")
+                            is PinVerifyResult.WrongPin -> 401 to errorJson("Sai mã PIN 8 số (còn ${verify.remainingAttemptsBeforeCooldown} lần)")
+                        }
                     }
                 }
                 method == "POST" && path == "/api/pair" -> {
@@ -207,8 +216,10 @@ class TvRemoteServer(
         if (code.length != 6 || code != repository.getPairingCode()) {
             return 401 to errorJson("Mã ghép nối 6 số không đúng")
         }
+        val token = repository.getOrEnsurePairToken()
         return 200 to JSONObject().apply {
             put("ok", true)
+            put("pairToken", token)
             put("status", buildStatusJson())
         }
     }
@@ -218,11 +229,15 @@ class TvRemoteServer(
             ?: return 400 to errorJson("Dữ liệu yêu cầu không hợp lệ")
 
         val pin = json.optString("pin", "")
+        val pairToken = json.optString("pairToken", "")
         val actionName = json.optString("action", "")
         val action = runCatching { RemoteCommandAction.valueOf(actionName) }.getOrNull()
             ?: return 400 to errorJson("Lệnh điều khiển không hợp lệ")
 
-        if (action != RemoteCommandAction.POWER_OFF_TV) {
+        val authorizedByPairToken = !repository.guardState.value.requirePinForPairedPhone &&
+            repository.isValidPairToken(pairToken)
+
+        if (action != RemoteCommandAction.POWER_OFF_TV && !authorizedByPairToken) {
             when (val verify = repository.verifyPin(pin)) {
                 is PinVerifyResult.Success -> Unit
                 is PinVerifyResult.Cooldown -> return 429 to errorJson("Đang tạm khóa ${verify.secondsRemaining}s do nhập sai PIN")
@@ -234,15 +249,25 @@ class TvRemoteServer(
         val message = when (action) {
             RemoteCommandAction.SWITCH_FAMILY -> {
                 repository.switchToFamilyMode()
-                "TV đã chuyển sang Chế độ Gia đình"
+                "TV đã chuyển sang Chế độ Gia đình — Mở toàn bộ mạng"
             }
             RemoteCommandAction.SWITCH_KIDS -> {
-                repository.switchToKidsMode()
-                "TV đã chuyển sang Chế độ Trẻ em"
+                repository.switchToKidsMode(resetIfLocked = true)
+                val updated = repository.guardState.value
+                if (updated.lockReason == LockReason.BEDTIME_CURFEW) {
+                    "Đã bật Chế độ Trẻ em nhưng hiện đang trong giờ giới nghiêm 21:00–06:00 (hãy chuyển Gia đình nếu muốn mở lúc này)"
+                } else {
+                    "TV đã bật Chế độ Trẻ em & mở lại mạng (${updated.watchLimitMinutes} phút)"
+                }
             }
             RemoteCommandAction.GRANT_1H -> {
                 repository.grantNewKidsOneHourSession()
-                "Đã cấp thêm 1 giờ xem cho Trẻ em trên TV"
+                val updated = repository.guardState.value
+                if (updated.lockReason == LockReason.BEDTIME_CURFEW) {
+                    "Hiện đang trong khung giờ ngủ 21:00–06:00 — hãy chọn Chế độ Gia đình nếu cần mở TV ngay"
+                } else {
+                    "Đã mở lại mạng & cấp phiên ${updated.watchLimitMinutes} phút mới cho Trẻ em trên TV"
+                }
             }
             RemoteCommandAction.TOGGLE_PAUSE -> {
                 repository.toggleKidsTimerPaused()
@@ -253,12 +278,17 @@ class TvRemoteServer(
                 if (hwSleep) {
                     "Đã tắt màn hình TV (chế độ ngủ), dừng âm thanh và ngắt mạng"
                 } else {
-                    "Đã ngắt mạng, dừng âm thanh và đưa TV vào màn hình tắt"
+                    "Đã ngắt mạng, dừng âm thanh và phủ màn hình tắt trên TV"
                 }
             }
             RemoteCommandAction.WAKE_TV -> {
                 repository.wakeTvFromStandby()
-                "Đã mở lại màn hình TV khỏi trạng thái tắt"
+                val updated = repository.guardState.value
+                if (updated.activeMode == WatchMode.KIDS && updated.lockReason == LockReason.BEDTIME_CURFEW) {
+                    "Đã mở lại từ trạng thái tắt (TV vẫn khóa đêm 21:00–06:00)"
+                } else {
+                    "Đã mở lại TV và kết nối mạng"
+                }
             }
         }
 
@@ -279,6 +309,9 @@ class TvRemoteServer(
             put("isPinConfigured", state.isPinConfigured)
             put("kidsRemainingSeconds", state.kidsRemainingSeconds)
             put("effectiveRemainingSeconds", state.effectiveRemainingSeconds)
+            put("breakRemainingSeconds", state.breakRemainingSeconds)
+            put("watchLimitMinutes", state.watchLimitMinutes)
+            put("breakDurationMinutes", state.breakDurationMinutes)
             put("isKidsLockedOut", state.isKidsLockedOut)
             put("lockReason", state.lockReason.name)
             put("isTimerPaused", state.isTimerPaused)
@@ -289,7 +322,9 @@ class TvRemoteServer(
             put("weeklyFamilyMinutes", report.totalFamilySeconds / 60)
             put("weeklyBlockEvents", report.totalBlockEvents)
             put("isDeviceAdminActive", state.isDeviceAdminActive)
+            put("isOverlayPermissionGranted", state.isOverlayPermissionGranted)
             put("isTvStandbyBlackout", state.isTvStandbyBlackout)
+            put("requirePinForPairedPhone", state.requirePinForPairedPhone)
         }
     }
 

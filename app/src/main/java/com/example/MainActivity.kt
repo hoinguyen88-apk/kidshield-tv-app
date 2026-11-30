@@ -2,6 +2,7 @@ package com.example
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
@@ -75,17 +76,24 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.data.model.DeviceRole
+import com.example.data.model.GuardState
+import com.example.data.model.LockReason
+import com.example.data.model.WatchMode
+import com.example.service.TvLockOverlayController
 import com.example.service.TvPowerController
 import com.example.service.WatchGuardForegroundService
 import com.example.ui.MainViewModel
 import com.example.ui.PinAction
 import com.example.ui.components.EncryptedPinDialog
+import com.example.ui.components.formatMinutesSeconds
 import com.example.ui.components.tvFocusHighlight
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.PhoneRemoteScreen
 import com.example.ui.screens.ReportsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.KidShieldTheme
+import com.example.ui.theme.LocalKidShieldColors
 
 sealed class AppDestination(
     val route: String,
@@ -134,18 +142,57 @@ class MainActivity : ComponentActivity() {
         setContent {
             val vm: MainViewModel = viewModel()
             activeViewModel = vm
+            LaunchedEffect(Unit) {
+                handlePinUnlockIntent(intent)
+            }
             KidShieldTheme(darkTheme = true) {
                 KidShieldRootApp(viewModel = vm)
             }
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handlePinUnlockIntent(intent)
+    }
+
     override fun onResume() {
         super.onResume()
+        isForeground = true
         WatchGuardForegroundService.ensureRunning(this)
+        WatchGuardForegroundService.syncOverlayImmediately(this)
         activeViewModel?.refreshVpnPermission()
         activeViewModel?.refreshDeviceAdmin()
+        activeViewModel?.refreshOverlayPermission()
         activeViewModel?.triggerImmediateTick()
+        handlePinUnlockIntent(intent)
+    }
+
+    override fun onPause() {
+        isForeground = false
+        WatchGuardForegroundService.syncOverlayImmediately(this)
+        super.onPause()
+    }
+
+    private fun handlePinUnlockIntent(targetIntent: Intent?) {
+        if (targetIntent?.getBooleanExtra(EXTRA_OPEN_PIN_UNLOCK, false) == true) {
+            targetIntent.removeExtra(EXTRA_OPEN_PIN_UNLOCK)
+            val vm = activeViewModel ?: return
+            val state = vm.guardState.value
+            val action = if (state.isTvStandbyBlackout) {
+                PinAction.VERIFY_WAKE_LOCAL_TV
+            } else {
+                PinAction.VERIFY_TO_FAMILY
+            }
+            vm.requestPinAction(action)
+        }
+    }
+
+    companion object {
+        @Volatile
+        var isForeground: Boolean = false
+        const val EXTRA_OPEN_PIN_UNLOCK = "extra_open_pin_unlock"
     }
 }
 
@@ -153,9 +200,6 @@ class MainActivity : ComponentActivity() {
 private fun KidShieldRootApp(viewModel: MainViewModel) {
     val context = LocalContext.current
     val navController = rememberNavController()
-    val backStackEntry by navController.currentBackStackEntryAsState()
-    val currentRoute = backStackEntry?.destination?.route ?: AppDestination.Dashboard.route
-
     val guardState by viewModel.guardState.collectAsStateWithLifecycle()
     val weeklyReport by viewModel.weeklyReport.collectAsStateWithLifecycle()
     val pinModalState by viewModel.pinModalState.collectAsStateWithLifecycle()
@@ -163,12 +207,54 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
     val bannerMessage by viewModel.statusBannerMessage.collectAsStateWithLifecycle()
     val phoneRemoteState by viewModel.phoneRemoteState.collectAsStateWithLifecycle()
 
+    val isParentRemote = guardState.deviceRole == DeviceRole.PARENT_REMOTE
+    val destinations = remember(isParentRemote) {
+        if (isParentRemote) {
+            listOf(AppDestination.Remote, AppDestination.Settings)
+        } else {
+            listOf(
+                AppDestination.Dashboard,
+                AppDestination.Remote,
+                AppDestination.Reports,
+                AppDestination.Settings
+            )
+        }
+    }
+    val initialStartDestination = remember {
+        if (guardState.deviceRole == DeviceRole.PARENT_REMOTE) {
+            AppDestination.Remote.route
+        } else {
+            AppDestination.Dashboard.route
+        }
+    }
+
+    val backStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = backStackEntry?.destination?.route ?: initialStartDestination
+
+    LaunchedEffect(guardState.deviceRole) {
+        if (guardState.deviceRole == DeviceRole.PARENT_REMOTE) {
+            if (currentRoute !in listOf(AppDestination.Remote.route, AppDestination.Settings.route)) {
+                navController.navigate(AppDestination.Remote.route) {
+                    popUpTo(0) { inclusive = true }
+                    launchSingleTop = true
+                }
+            }
+        }
+    }
+
     val snackbarHostState = remember { SnackbarHostState() }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
         viewModel.refreshVpnPermission()
+        viewModel.triggerImmediateTick()
+    }
+
+    val overlayPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        viewModel.refreshOverlayPermission()
         viewModel.triggerImmediateTick()
     }
 
@@ -232,6 +318,55 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
         }
     }
 
+    val requestOverlaySetup: () -> Unit = {
+        val primaryIntent = TvLockOverlayController.buildOverlayPermissionIntent(context)
+        val launched = runCatching {
+            if (primaryIntent.resolveActivity(context.packageManager) != null) {
+                overlayPermissionLauncher.launch(primaryIntent)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+
+        if (!launched) {
+            val genericOverlayIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
+            } else {
+                Intent(android.provider.Settings.ACTION_SETTINGS)
+            }
+            val fallbackLaunched = runCatching {
+                if (genericOverlayIntent.resolveActivity(context.packageManager) != null) {
+                    overlayPermissionLauncher.launch(genericOverlayIntent)
+                    true
+                } else {
+                    false
+                }
+            }.getOrDefault(false)
+
+            if (!fallbackLaunched) {
+                val appDetailsIntent = Intent(
+                    android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.parse("package:${context.packageName}")
+                )
+                val detailsLaunched = runCatching {
+                    if (appDetailsIntent.resolveActivity(context.packageManager) != null) {
+                        overlayPermissionLauncher.launch(appDetailsIntent)
+                        true
+                    } else {
+                        false
+                    }
+                }.getOrDefault(false)
+
+                if (!detailsLaunched) {
+                    viewModel.showBannerMessage(
+                        "Hãy vào Cài đặt TV -> Ứng dụng -> Quyền truy cập đặc biệt -> Hiển thị trên ứng dụng khác và bật cho KidShield TV."
+                    )
+                }
+            }
+        }
+    }
+
     val requestDeviceAdminSetup: () -> Unit = {
         val intent = TvPowerController.buildEnableDeviceAdminIntent(context)
         if (intent.resolveActivity(context.packageManager) != null) {
@@ -242,13 +377,6 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
             )
         }
     }
-
-    val destinations = listOf(
-        AppDestination.Dashboard,
-        AppDestination.Remote,
-        AppDestination.Reports,
-        AppDestination.Settings
-    )
 
     val navigateTo: (AppDestination) -> Unit = { dest ->
         navController.navigate(dest.route) {
@@ -331,13 +459,14 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
                 ) {
                     NavHost(
                         navController = navController,
-                        startDestination = AppDestination.Dashboard.route,
+                        startDestination = initialStartDestination,
                         modifier = Modifier.widthIn(max = 1120.dp)
                     ) {
                         composable(AppDestination.Dashboard.route) {
                             DashboardScreen(
                                 guardState = guardState,
                                 onRequestVpnPermission = requestVpnSetup,
+                                onRequestOverlayPermission = requestOverlaySetup,
                                 onRequestSetupPin = {
                                     viewModel.requestPinAction(PinAction.SETUP_INITIAL)
                                 },
@@ -363,6 +492,7 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
 
                         composable(AppDestination.Remote.route) {
                             PhoneRemoteScreen(
+                                guardState = guardState,
                                 remoteState = phoneRemoteState,
                                 onStartDiscovery = { force -> viewModel.startLanTvDiscovery(force) },
                                 onStopDiscovery = viewModel::stopLanTvDiscovery,
@@ -416,6 +546,11 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
                                     viewModel.requestPinAction(PinAction.VERIFY_OPEN_SETTINGS)
                                 },
                                 onRequestVpnPermission = requestVpnSetup,
+                                onRequestOverlayPermission = requestOverlaySetup,
+                                onSelectDeviceRole = viewModel::setDeviceRole,
+                                onUpdateWatchAndBreakMinutes = viewModel::setWatchAndBreakMinutes,
+                                onToggleAutoSleepOnLockout = viewModel::setAutoSleepOnLockout,
+                                onToggleRequirePinForPairedPhone = viewModel::setRequirePinForPairedPhone,
                                 onToggleShuffledKeypad = viewModel::setShuffledKeypadEnabled,
                                 onToggleLockToKidsOnBoot = viewModel::setLockToKidsOnBoot,
                                 onToggleTvServer = viewModel::setTvServerEnabled,
@@ -434,10 +569,26 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
             }
         }
 
-        if (guardState.isTvStandbyBlackout) {
+        if (guardState.isTvDevice && guardState.deviceRole == DeviceRole.TV_GUARD && guardState.isTvStandbyBlackout) {
             TvStandbyBlackoutOverlay(
                 onUnlockWithPin = {
                     viewModel.requestPinAction(PinAction.VERIFY_WAKE_LOCAL_TV)
+                }
+            )
+        } else if (
+            guardState.isTvDevice &&
+            guardState.deviceRole == DeviceRole.TV_GUARD &&
+            guardState.activeMode == WatchMode.KIDS &&
+            guardState.isKidsLockedOut &&
+            !guardState.isParentUnlockedInApp
+        ) {
+            TvKidsLockoutOverlay(
+                guardState = guardState,
+                onUnlockToFamily = {
+                    viewModel.requestPinAction(PinAction.VERIFY_TO_FAMILY)
+                },
+                onOpenParentSettings = {
+                    viewModel.requestPinAction(PinAction.VERIFY_OPEN_SETTINGS)
                 }
             )
         }
@@ -510,6 +661,119 @@ private fun TvStandbyBlackoutOverlay(
                 Icon(Icons.Default.LockOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Mở lại TV (PIN 8 số)")
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvKidsLockoutOverlay(
+    guardState: GuardState,
+    onUnlockToFamily: () -> Unit,
+    onOpenParentSettings: () -> Unit
+) {
+    BackHandler {
+        // Prevent children from backing out of the TV lockout screen
+    }
+
+    val semantic = LocalKidShieldColors.current
+    val focusRequester = remember { FocusRequester() }
+    val isCurfew = guardState.lockReason == LockReason.BEDTIME_CURFEW
+
+    LaunchedEffect(Unit) {
+        runCatching { focusRequester.requestFocus() }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFA050814))
+            .padding(28.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier.widthIn(max = 520.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.LockOpen,
+                contentDescription = "TV đang khóa bảo vệ",
+                tint = if (isCurfew) semantic.locked else semantic.warning,
+                modifier = Modifier.size(56.dp)
+            )
+            Text(
+                text = if (isCurfew) {
+                    "Đã đến 21:00 – Giờ đi ngủ!"
+                } else {
+                    "Đã hết ${guardState.watchLimitMinutes} phút xem TV!"
+                },
+                style = MaterialTheme.typography.headlineMedium,
+                color = Color.White,
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = if (isCurfew) {
+                    "Mạng TV đã ngắt và toàn bộ ứng dụng/trò chơi đã dừng. TV sẽ tự mở lại lúc 06:00 sáng (Chế độ Trẻ em)."
+                } else {
+                    "Mạng TV đã ngắt, âm thanh đã tắt và toàn bộ ứng dụng/trò chơi đã bị khóa. Hết thời gian nghỉ sẽ tự mở mạng lại ở Chế độ Trẻ em."
+                },
+                style = MaterialTheme.typography.bodyLarge,
+                color = Color(0xFFCBD5E1),
+                textAlign = TextAlign.Center
+            )
+
+            androidx.compose.material3.Surface(
+                shape = RoundedCornerShape(50),
+                color = if (isCurfew) semantic.lockedContainer else semantic.warningContainer
+            ) {
+                Text(
+                    text = if (isCurfew) {
+                        "Tự mở lại lúc 06:00 sáng • Giờ TV: ${guardState.currentClockFormatted}"
+                    } else if (guardState.breakRemainingSeconds > 0) {
+                        "Tự mở mạng lại (Chế độ Trẻ em) sau ${formatMinutesSeconds(guardState.breakRemainingSeconds)}"
+                    } else {
+                        "Đang chuẩn bị mở lại mạng cho phiên mới..."
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                    color = if (isCurfew) semantic.locked else semantic.warning,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            if (!guardState.isOverlayPermissionGranted) {
+                Text(
+                    text = "Mẹo: Phụ huynh hãy vào Cài đặt cấp quyền \"Hiển thị trên ứng dụng khác\" để khóa đè mọi game offline nếu bé bấm nút Home.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = semantic.warning,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            androidx.compose.material3.Button(
+                onClick = onUnlockToFamily,
+                modifier = Modifier
+                    .height(52.dp)
+                    .focusRequester(focusRequester)
+                    .tvFocusHighlight(shape = RoundedCornerShape(26.dp), focusedBorderColor = Color.White)
+                    .testTag("tv_lockout_family_unlock_button")
+            ) {
+                Icon(Icons.Default.LockOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Mở Chế độ Gia đình (PIN 8 số)")
+            }
+
+            OutlinedButton(
+                onClick = onOpenParentSettings,
+                modifier = Modifier
+                    .height(48.dp)
+                    .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
+                    .testTag("tv_lockout_parent_settings_button")
+            ) {
+                Text("Vào Cài đặt Phụ huynh (PIN 8 số)")
             }
         }
     }

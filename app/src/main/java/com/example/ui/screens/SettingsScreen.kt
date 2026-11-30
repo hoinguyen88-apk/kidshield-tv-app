@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,15 +19,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddAlarm
+import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.ChildCare
 import androidx.compose.material.icons.filled.EnhancedEncryption
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NightlightRound
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Pin
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Shuffle
+import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.VpnLock
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
@@ -39,11 +46,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.model.DeviceRole
 import com.example.data.model.GuardState
 import com.example.data.model.WatchMode
 import com.example.ui.components.tvFocusHighlight
@@ -54,6 +64,11 @@ fun SettingsScreen(
     guardState: GuardState,
     onUnlockParent: () -> Unit,
     onRequestVpnPermission: () -> Unit,
+    onRequestOverlayPermission: () -> Unit,
+    onSelectDeviceRole: (DeviceRole) -> Unit,
+    onUpdateWatchAndBreakMinutes: (Int, Int) -> Unit,
+    onToggleAutoSleepOnLockout: (Boolean) -> Unit,
+    onToggleRequirePinForPairedPhone: (Boolean) -> Unit,
     onToggleShuffledKeypad: (Boolean) -> Unit,
     onToggleLockToKidsOnBoot: (Boolean) -> Unit,
     onToggleTvServer: (Boolean) -> Unit,
@@ -63,12 +78,15 @@ fun SettingsScreen(
     onRequestDeviceAdmin: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    val isUnlocked = guardState.isParentUnlockedInApp || guardState.activeMode == WatchMode.FAMILY
+    val isParentRemote = guardState.deviceRole == DeviceRole.PARENT_REMOTE
+    val isUnlocked = isParentRemote ||
+        guardState.isParentUnlockedInApp ||
+        guardState.activeMode == WatchMode.FAMILY
 
     if (!isUnlocked) {
         ParentLockedGate(
             title = "Cài đặt dành cho Phụ huynh",
-            description = "Nhập mã PIN 8 số để thay đổi cấu hình bảo mật, cấp thêm giờ xem hoặc đổi mã PIN.",
+            description = "Nhập mã PIN 8 số để thay đổi cấu hình bảo mật, chu kỳ xem/nghỉ, cấp thêm giờ hoặc đổi mã PIN.",
             onUnlock = onUnlockParent,
             modifier = modifier
         )
@@ -89,6 +107,39 @@ fun SettingsScreen(
             style = MaterialTheme.typography.headlineMedium,
             color = MaterialTheme.colorScheme.onBackground
         )
+
+        // Device Role Card (Phones are always Parent Remote; TVs are always Protected TV)
+        DeviceRoleCard(
+            currentRole = guardState.deviceRole,
+            isTvHardware = guardState.isTvDevice
+        )
+
+        if (isParentRemote) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.large,
+                color = semantic.kidsSafeContainer.copy(alpha = 0.45f),
+                tonalElevation = 2.dp
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Điện thoại chỉ dùng để điều khiển TV",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = semantic.kidsSafe
+                    )
+                    Text(
+                        text = "• Máy này không bao giờ bật VPN, không đếm giờ và không tự khóa khi TV hết giờ xem.\n" +
+                            "• Toàn bộ lệnh Bật Trẻ em, Gia đình, Cấp thêm giờ, Tắt TV được thực hiện ở tab Điều khiển TV.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+            return@Column
+        }
 
         // VPN Protection Card
         Surface(
@@ -147,6 +198,69 @@ fun SettingsScreen(
                             .testTag("settings_enable_vpn_button")
                     ) {
                         Text(stringResource(R.string.btn_enable_vpn))
+                    }
+                }
+            }
+        }
+
+        // Overlay Game Blocker Card
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(
+                                if (guardState.isOverlayPermissionGranted) semantic.kidsSafeContainer
+                                else semantic.warningContainer
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Layers,
+                            contentDescription = "Quyền khóa đè lên Game Offline",
+                            tint = if (guardState.isOverlayPermissionGranted) semantic.kidsSafe else semantic.warning
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Khóa đè lên Game Offline & Ứng dụng khác",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = if (guardState.isOverlayPermissionGranted) {
+                                "Đã bật — Khi hết giờ sẽ che toàn màn hình TV, chặn cả game chơi không cần mạng"
+                            } else {
+                                "Chưa bật — Trẻ vẫn có thể chơi game offline dù mạng đã ngắt nếu chưa cấp quyền này"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (guardState.isOverlayPermissionGranted) semantic.kidsSafe else semantic.warning
+                        )
+                    }
+                }
+                if (!guardState.isOverlayPermissionGranted) {
+                    Button(
+                        onClick = onRequestOverlayPermission,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
+                            .testTag("settings_enable_overlay_button")
+                    ) {
+                        Text("Cấp quyền Hiển thị trên ứng dụng khác")
                     }
                 }
             }
@@ -215,6 +329,82 @@ fun SettingsScreen(
             }
         }
 
+        // Watch & Break Cycle Selector
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Timer,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Column {
+                        Text(
+                            text = "Chu kỳ Xem & Nghỉ tự mở lại mạng",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Xem ${guardState.watchLimitMinutes}p → Ngắt mạng & khóa game ${guardState.breakDurationMinutes}p → Tự mở lại",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = semantic.kidsSafe
+                        )
+                    }
+                }
+
+                Text(
+                    text = "Thời lượng xem mỗi phiên:",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(30, 60, 90).forEach { mins ->
+                        DurationChoiceChip(
+                            label = "$mins phút",
+                            selected = guardState.watchLimitMinutes == mins,
+                            onClick = { onUpdateWatchAndBreakMinutes(mins, guardState.breakDurationMinutes) },
+                            testTag = "watch_minutes_$mins",
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                Text(
+                    text = "Thời gian nghỉ trước khi tự mở lại:",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(15, 30, 60).forEach { mins ->
+                        DurationChoiceChip(
+                            label = "$mins phút",
+                            selected = guardState.breakDurationMinutes == mins,
+                            onClick = { onUpdateWatchAndBreakMinutes(guardState.watchLimitMinutes, mins) },
+                            testTag = "break_minutes_$mins",
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+
         // Security Toggles
         Surface(
             modifier = Modifier.fillMaxWidth(),
@@ -237,6 +427,28 @@ fun SettingsScreen(
                     checked = guardState.tvServerEnabled,
                     onCheckedChange = onToggleTvServer,
                     testTag = "toggle_tv_server"
+                )
+
+                SettingToggleRow(
+                    icon = Icons.Default.Pin,
+                    title = "Yêu cầu PIN 8 số với Điện thoại đã ghép nối",
+                    subtitle = if (guardState.requirePinForPairedPhone) {
+                        "Đang bật — Mỗi lần bấm đổi chế độ trên điện thoại phải nhập lại PIN 8 số"
+                    } else {
+                        "Đang tắt (Khuyên dùng) — Điện thoại đã ghép nối QR/6 số bấm đổi chế độ 1 chạm"
+                    },
+                    checked = guardState.requirePinForPairedPhone,
+                    onCheckedChange = onToggleRequirePinForPairedPhone,
+                    testTag = "toggle_require_pin_paired"
+                )
+
+                SettingToggleRow(
+                    icon = Icons.Default.Bedtime,
+                    title = "Tự đưa TV vào chế độ ngủ khi hết giờ",
+                    subtitle = "Khi hết giờ sẽ ngắt tiếng và tắt màn hình ngay nếu đã bật Device Admin",
+                    checked = guardState.autoSleepOnLockout,
+                    onCheckedChange = onToggleAutoSleepOnLockout,
+                    testTag = "toggle_auto_sleep_lockout"
                 )
 
                 SettingToggleRow(
@@ -277,7 +489,7 @@ fun SettingsScreen(
                 )
                 PolicyRow(
                     icon = Icons.Default.ChildCare,
-                    text = "Mặc định Chế độ Trẻ em: tối đa 60 phút mỗi phiên, tự ngắt mạng khi hết giờ."
+                    text = "Chế độ Trẻ em: xem tối đa ${guardState.watchLimitMinutes} phút, tự ngắt mạng & khóa game trong ${guardState.breakDurationMinutes} phút rồi tự mở lại."
                 )
                 PolicyRow(
                     icon = Icons.Default.NightlightRound,
@@ -302,7 +514,7 @@ fun SettingsScreen(
             ) {
                 Icon(Icons.Default.AddAlarm, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Cấp lại phiên 1 giờ cho Trẻ em")
+                Text("Mở ngay phiên ${guardState.watchLimitMinutes} phút mới cho Trẻ em")
             }
 
             OutlinedButton(
@@ -333,6 +545,90 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DeviceRoleCard(
+    currentRole: DeviceRole,
+    isTvHardware: Boolean
+) {
+    val semantic = LocalKidShieldColors.current
+    val isRemote = currentRole == DeviceRole.PARENT_REMOTE || !isTvHardware
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 2.dp
+    ) {
+        Row(
+            modifier = Modifier.padding(18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (isRemote) semantic.familyContainer else semantic.kidsSafeContainer),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (isRemote) Icons.Default.PhoneAndroid else Icons.Default.Tv,
+                    contentDescription = "Vai trò thiết bị",
+                    tint = if (isRemote) semantic.family else semantic.kidsSafe
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (isRemote) "Điện thoại Điều khiển TV" else "TV Được Bảo Vệ",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = if (isRemote) {
+                        "Tự động nhận diện Điện thoại — chỉ dùng để điều khiển TV, tuyệt đối không khóa hay ngắt mạng máy này."
+                    } else {
+                        "Tự động nhận diện Android TV / Google TV — áp dụng đếm giờ Trẻ em, ngắt mạng và khóa game khi hết giờ."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DurationChoiceChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTag: String,
+    modifier: Modifier = Modifier
+) {
+    val semantic = LocalKidShieldColors.current
+    val shape = RoundedCornerShape(12.dp)
+    Box(
+        modifier = modifier
+            .height(48.dp)
+            .tvFocusHighlight(shape = shape, focusedBorderColor = semantic.kidsSafe)
+            .clip(shape)
+            .background(if (selected) semantic.kidsSafeContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+            .border(
+                width = if (selected) 1.5.dp else 1.dp,
+                color = if (selected) semantic.kidsSafe else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                shape = shape
+            )
+            .clickable(onClick = onClick)
+            .testTag(testTag),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+            color = if (selected) semantic.kidsSafe else MaterialTheme.colorScheme.onSurface
+        )
     }
 }
 

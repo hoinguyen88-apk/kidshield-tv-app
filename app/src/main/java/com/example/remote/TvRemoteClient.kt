@@ -259,7 +259,8 @@ class TvRemoteClient(private val context: Context) {
                     val body = readResponseBody(conn, respCode >= 400)
                     val json = JSONObject(body)
                     if (respCode in 200..299 && json.optBoolean("ok", false)) {
-                        parseStatusJson(json.getJSONObject("status"), host, port)
+                        val token = json.optString("pairToken", "")
+                        parseStatusJson(json.getJSONObject("status"), host, port, pairToken = token)
                     } else {
                         throw IllegalStateException(json.optString("error", "Mã ghép nối không đúng"))
                     }
@@ -357,12 +358,20 @@ class TvRemoteClient(private val context: Context) {
         }
     }
 
-    suspend fun fetchWeeklyReport(host: String, port: Int, pin: String): Result<WeeklyReportUiState> =
+    suspend fun fetchWeeklyReport(
+        host: String,
+        port: Int,
+        pin: String,
+        pairToken: String = ""
+    ): Result<WeeklyReportUiState> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val conn = (URL("http://$host:$port/api/report").openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     setRequestProperty("X-KidShield-Pin", pin)
+                    if (pairToken.isNotBlank()) {
+                        setRequestProperty("X-KidShield-Token", pairToken)
+                    }
                     connectTimeout = 3000
                     readTimeout = 3000
                 }
@@ -410,7 +419,8 @@ class TvRemoteClient(private val context: Context) {
         host: String,
         port: Int,
         pin: String,
-        action: RemoteCommandAction
+        action: RemoteCommandAction,
+        pairToken: String = ""
     ): RemoteCommandResult = withContext(Dispatchers.IO) {
         try {
             val conn = (URL("http://$host:$port/api/command").openConnection() as HttpURLConnection).apply {
@@ -423,6 +433,9 @@ class TvRemoteClient(private val context: Context) {
             try {
                 val payload = JSONObject().apply {
                     put("pin", pin)
+                    if (pairToken.isNotBlank()) {
+                        put("pairToken", pairToken)
+                    }
                     put("action", action.name)
                 }.toString()
                 OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
@@ -434,7 +447,7 @@ class TvRemoteClient(private val context: Context) {
                 val json = JSONObject(body)
                 if (code in 200..299 && json.optBoolean("ok", false)) {
                     val statusObj = json.optJSONObject("status")
-                    val updated = statusObj?.let { parseStatusJson(it, host, port) }
+                    val updated = statusObj?.let { parseStatusJson(it, host, port, pairToken) }
                     RemoteCommandResult.Success(
                         message = json.optString("message", "Đã thực hiện trên TV"),
                         updatedStatus = updated
@@ -450,7 +463,12 @@ class TvRemoteClient(private val context: Context) {
         }
     }
 
-    private fun parseStatusJson(json: JSONObject, host: String, port: Int): RemoteTvStatus {
+    private fun parseStatusJson(
+        json: JSONObject,
+        host: String,
+        port: Int,
+        pairToken: String = ""
+    ): RemoteTvStatus {
         return RemoteTvStatus(
             deviceName = json.optString("deviceName", "Xiaomi Google TV"),
             host = host,
@@ -461,6 +479,9 @@ class TvRemoteClient(private val context: Context) {
             isPinConfigured = json.optBoolean("isPinConfigured", true),
             kidsRemainingSeconds = json.optInt("kidsRemainingSeconds", 0),
             effectiveRemainingSeconds = json.optInt("effectiveRemainingSeconds", 0),
+            breakRemainingSeconds = json.optInt("breakRemainingSeconds", 0),
+            watchLimitMinutes = json.optInt("watchLimitMinutes", 60),
+            breakDurationMinutes = json.optInt("breakDurationMinutes", 60),
             isKidsLockedOut = json.optBoolean("isKidsLockedOut", false),
             lockReason = runCatching {
                 LockReason.valueOf(json.optString("lockReason", LockReason.NONE.name))
@@ -473,7 +494,10 @@ class TvRemoteClient(private val context: Context) {
             weeklyFamilyMinutes = json.optInt("weeklyFamilyMinutes", 0),
             weeklyBlockEvents = json.optInt("weeklyBlockEvents", 0),
             isDeviceAdminActive = json.optBoolean("isDeviceAdminActive", false),
-            isTvStandbyBlackout = json.optBoolean("isTvStandbyBlackout", false)
+            isOverlayPermissionGranted = json.optBoolean("isOverlayPermissionGranted", false),
+            isTvStandbyBlackout = json.optBoolean("isTvStandbyBlackout", false),
+            requirePinForPairedPhone = json.optBoolean("requirePinForPairedPhone", false),
+            pairToken = pairToken
         )
     }
 

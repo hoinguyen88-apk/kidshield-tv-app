@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AllInclusive
+import androidx.compose.material.icons.filled.HourglassBottom
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NightlightRound
 import androidx.compose.material.icons.filled.PauseCircle
@@ -52,11 +53,21 @@ fun TimerRingCanvas(
 ) {
     val semantic = LocalKidShieldColors.current
     val isFamily = guardState.activeMode == WatchMode.FAMILY
+    val isCurfewLocked = !isFamily && guardState.lockReason == LockReason.BEDTIME_CURFEW
+    val isBreakCooldown = !isFamily &&
+        guardState.isKidsLockedOut &&
+        guardState.lockReason == LockReason.ONE_HOUR_LIMIT &&
+        guardState.breakRemainingSeconds > 0
     val isLocked = !isFamily && guardState.isKidsLockedOut
     val isWarning = !isFamily && !isLocked && guardState.effectiveRemainingSeconds <= 600
 
     val targetProgress = when {
         isFamily -> 1f
+        isCurfewLocked -> 0f
+        isBreakCooldown -> {
+            val totalBreak = (guardState.breakDurationMinutes * 60).coerceAtLeast(1)
+            (guardState.breakRemainingSeconds.toFloat() / totalBreak).coerceIn(0f, 1f)
+        }
         isLocked -> 0f
         else -> (guardState.effectiveRemainingSeconds.toFloat() / guardState.sessionLimitSeconds.coerceAtLeast(1))
             .coerceIn(0f, 1f)
@@ -71,6 +82,8 @@ fun TimerRingCanvas(
     val primaryRingColor by animateColorAsState(
         targetValue = when {
             isFamily -> semantic.family
+            isCurfewLocked -> semantic.locked
+            isBreakCooldown -> semantic.warning
             isLocked -> semantic.locked
             isWarning -> semantic.warning
             else -> semantic.kidsSafe
@@ -81,6 +94,8 @@ fun TimerRingCanvas(
     val secondaryRingColor by animateColorAsState(
         targetValue = when {
             isFamily -> semantic.kidsSafe
+            isCurfewLocked -> Color(0xFF991B1B)
+            isBreakCooldown -> Color(0xFFF97316)
             isLocked -> Color(0xFF991B1B)
             isWarning -> Color(0xFFF97316)
             else -> MaterialTheme.colorScheme.tertiary
@@ -112,7 +127,6 @@ fun TimerRingCanvas(
             val topLeft = Offset(inset, inset)
             val center = Offset(size.width / 2f, size.height / 2f)
 
-            // Ambient radial glow behind ring
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
@@ -126,7 +140,6 @@ fun TimerRingCanvas(
                 center = center
             )
 
-            // Background track
             drawArc(
                 color = trackColor,
                 startAngle = 135f,
@@ -137,7 +150,6 @@ fun TimerRingCanvas(
                 style = Stroke(width = strokePx, cap = StrokeCap.Round)
             )
 
-            // Active progress arc
             if (animatedProgress > 0.005f) {
                 drawArc(
                     brush = Brush.sweepGradient(
@@ -161,7 +173,8 @@ fun TimerRingCanvas(
         ) {
             val statusIcon = when {
                 isFamily -> Icons.Default.AllInclusive
-                guardState.lockReason == LockReason.BEDTIME_CURFEW -> Icons.Default.NightlightRound
+                isCurfewLocked -> Icons.Default.NightlightRound
+                isBreakCooldown -> Icons.Default.HourglassBottom
                 isLocked -> Icons.Default.Lock
                 guardState.isTimerPaused -> Icons.Default.PauseCircle
                 else -> Icons.Default.Shield
@@ -178,6 +191,8 @@ fun TimerRingCanvas(
 
             val mainReadout = when {
                 isFamily -> "MỞ KHÓA"
+                isCurfewLocked -> "00:00"
+                isBreakCooldown -> formatMinutesSeconds(guardState.breakRemainingSeconds)
                 isLocked -> "00:00"
                 else -> formatMinutesSeconds(guardState.effectiveRemainingSeconds)
             }
@@ -196,10 +211,11 @@ fun TimerRingCanvas(
 
             val pillText = when {
                 isFamily -> "GIA ĐÌNH • TỰ DO"
-                guardState.lockReason == LockReason.BEDTIME_CURFEW -> "KHÓA SAU 21:00"
-                isLocked -> "HẾT 1 GIỜ • NGẮT MẠNG"
+                isCurfewLocked -> "KHÓA SAU 21:00"
+                isBreakCooldown -> "NGHỈ CHỜ MỞ LẠI"
+                isLocked -> "HẾT GIỜ • NGẮT MẠNG"
                 guardState.isTimerPaused -> "TẠM DỪNG • NGẮT MẠNG"
-                else -> "GIỚI HẠN 60 PHÚT"
+                else -> "GIỚI HẠN ${guardState.watchLimitMinutes} PHÚT"
             }
 
             Surface(

@@ -2,6 +2,11 @@ package com.example.data.model
 
 import com.example.data.local.WatchSessionEntity
 
+enum class DeviceRole {
+    TV_GUARD,
+    PARENT_REMOTE
+}
+
 enum class WatchMode {
     KIDS,
     FAMILY
@@ -14,15 +19,22 @@ enum class LockReason {
 }
 
 data class GuardState(
+    val deviceRole: DeviceRole = DeviceRole.TV_GUARD,
     val activeMode: WatchMode = WatchMode.KIDS,
     val isPinConfigured: Boolean = false,
     val kidsRemainingSeconds: Int = 3600,
     val sessionLimitSeconds: Int = 3600,
+    val watchLimitMinutes: Int = 60,
+    val breakDurationMinutes: Int = 60,
+    val breakRemainingSeconds: Int = 0,
     val isKidsLockedOut: Boolean = false,
     val lockReason: LockReason = LockReason.NONE,
     val isTimerPaused: Boolean = false,
     val isNetworkBlocked: Boolean = false,
     val isVpnPermissionGranted: Boolean = false,
+    val isOverlayPermissionGranted: Boolean = false,
+    val autoSleepOnLockout: Boolean = false,
+    val requirePinForPairedPhone: Boolean = false,
     val curfewStartHour: Int = 21,
     val curfewEndHour: Int = 6,
     val shuffledKeypadEnabled: Boolean = true,
@@ -42,7 +54,8 @@ data class GuardState(
     val isDeviceAdminActive: Boolean = false,
     val isTvStandbyBlackout: Boolean = false,
     val lastRemoteTvHost: String = "",
-    val lastRemoteTvPort: Int = 8745
+    val lastRemoteTvPort: Int = 8745,
+    val lastRemotePairToken: String = ""
 )
 
 data class DailyUsagePoint(

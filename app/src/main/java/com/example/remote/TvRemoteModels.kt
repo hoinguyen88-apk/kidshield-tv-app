@@ -27,6 +27,9 @@ data class RemoteTvStatus(
     val isPinConfigured: Boolean,
     val kidsRemainingSeconds: Int,
     val effectiveRemainingSeconds: Int,
+    val breakRemainingSeconds: Int = 0,
+    val watchLimitMinutes: Int = 60,
+    val breakDurationMinutes: Int = 60,
     val isKidsLockedOut: Boolean,
     val lockReason: LockReason,
     val isTimerPaused: Boolean,
@@ -37,7 +40,10 @@ data class RemoteTvStatus(
     val weeklyFamilyMinutes: Int,
     val weeklyBlockEvents: Int,
     val isDeviceAdminActive: Boolean = false,
-    val isTvStandbyBlackout: Boolean = false
+    val isOverlayPermissionGranted: Boolean = false,
+    val isTvStandbyBlackout: Boolean = false,
+    val requirePinForPairedPhone: Boolean = false,
+    val pairToken: String = ""
 )
 
 sealed class RemoteCommandResult {

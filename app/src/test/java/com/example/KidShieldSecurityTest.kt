@@ -3,9 +3,17 @@ package com.example
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.GuardPreferences
+import com.example.data.local.WatchDao
+import com.example.data.local.WatchSessionEntity
+import com.example.data.model.DeviceRole
 import com.example.data.model.LockReason
 import com.example.data.model.WatchMode
+import com.example.data.repository.WatchGuardRepository
 import com.example.data.security.PinCryptoHelper
+import java.util.Calendar
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -18,6 +26,48 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class KidShieldSecurityTest {
+
+    private class FakeWatchDao : WatchDao {
+        private val sessions = mutableListOf<WatchSessionEntity>()
+        private val flow = MutableStateFlow<List<WatchSessionEntity>>(emptyList())
+        private var nextId = 1L
+
+        override fun observeSessionsSince(sinceMillis: Long): Flow<List<WatchSessionEntity>> = flow
+
+        override suspend fun getSessionById(id: Long): WatchSessionEntity? {
+            return sessions.firstOrNull { it.id == id }
+        }
+
+        override suspend fun insertSession(session: WatchSessionEntity): Long {
+            val id = nextId++
+            sessions.add(0, session.copy(id = id))
+            flow.value = sessions.toList()
+            return id
+        }
+
+        override suspend fun updateSession(session: WatchSessionEntity) {
+            val idx = sessions.indexOfFirst { it.id == session.id }
+            if (idx >= 0) {
+                sessions[idx] = session
+                flow.value = sessions.toList()
+            }
+        }
+
+        override suspend fun closeStaleActiveSessions(reason: String, endedAt: Long, excludeId: Long) {
+            for (i in sessions.indices) {
+                val s = sessions[i]
+                if (s.endReason == "ACTIVE" && s.id != excludeId) {
+                    sessions[i] = s.copy(endReason = reason, endedAtMillis = endedAt)
+                }
+            }
+            flow.value = sessions.toList()
+        }
+
+        override suspend fun deleteAll() {
+            sessions.clear()
+            flow.value = emptyList()
+        }
+    }
 
     @Test
     fun `pin hashing and verification requires exact 8-digit match`() {
@@ -58,5 +108,123 @@ class KidShieldSecurityTest {
         assertEquals(0, prefs2.kidsRemainingSeconds)
         assertTrue(prefs2.isKidsLockedOut)
         assertEquals(LockReason.ONE_HOUR_LIMIT, prefs2.lockReason)
+    }
+
+    @Test
+    fun `phone defaults to parent remote role and never blocks network`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = GuardPreferences(context)
+        assertFalse(prefs.isTvDevice)
+        assertEquals(DeviceRole.PARENT_REMOTE, prefs.deviceRole)
+
+        // Even if stale lockout flags or setDeviceRole(TV_GUARD) occurred on a phone, it remains PARENT_REMOTE and never blocks
+        prefs.deviceRole = DeviceRole.TV_GUARD
+        prefs.isKidsLockedOut = true
+        prefs.activeMode = WatchMode.KIDS
+        val repo = WatchGuardRepository(context, prefs, FakeWatchDao())
+        repo.setDeviceRole(DeviceRole.TV_GUARD)
+        repo.onTick()
+
+        val state = repo.guardState.value
+        assertEquals(DeviceRole.PARENT_REMOTE, state.deviceRole)
+        assertFalse(state.isNetworkBlocked)
+        assertFalse(state.isKidsLockedOut)
+        assertFalse(state.tvServerEnabled)
+    }
+
+    @Test
+    fun `tv guard auto unlocks and restores network after break cooldown expires`() = runBlocking {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val isCurfew = hour >= GuardPreferences.CURFEW_START_HOUR || hour < GuardPreferences.CURFEW_END_HOUR
+        if (isCurfew) return@runBlocking
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = GuardPreferences(context, forceTvDeviceForTest = true).apply {
+            activeMode = WatchMode.KIDS
+            watchLimitMinutes = 60
+            breakDurationMinutes = 60
+            kidsRemainingSeconds = 0
+            isKidsLockedOut = true
+            lockReason = LockReason.ONE_HOUR_LIMIT
+            breakUnlockAtMillis = System.currentTimeMillis() - 1000L
+        }
+        val repo = WatchGuardRepository(context, prefs, FakeWatchDao())
+        repo.onTick()
+
+        val state = repo.guardState.value
+        assertEquals(WatchMode.KIDS, state.activeMode)
+        assertFalse(state.isKidsLockedOut)
+        assertFalse(state.isNetworkBlocked)
+        assertEquals(LockReason.NONE, state.lockReason)
+        assertEquals(3599, state.kidsRemainingSeconds)
+    }
+
+    @Test
+    fun `switching tv back to kids mode resets expired session and rotates token on code regen`() = runBlocking {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val isCurfew = hour >= GuardPreferences.CURFEW_START_HOUR || hour < GuardPreferences.CURFEW_END_HOUR
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = GuardPreferences(context, forceTvDeviceForTest = true).apply {
+            activeMode = WatchMode.FAMILY
+            kidsRemainingSeconds = 0
+            isKidsLockedOut = true
+            lockReason = LockReason.ONE_HOUR_LIMIT
+        }
+        val repo = WatchGuardRepository(context, prefs, FakeWatchDao())
+        val initialToken = repo.getOrEnsurePairToken()
+        assertTrue(repo.isValidPairToken(initialToken))
+
+        repo.regeneratePairingCode()
+        val rotatedToken = repo.getOrEnsurePairToken()
+        assertNotEquals(initialToken, rotatedToken)
+        assertFalse(repo.isValidPairToken(initialToken))
+        assertTrue(repo.isValidPairToken(rotatedToken))
+
+        repo.switchToKidsMode(resetIfLocked = true)
+        val state = repo.guardState.value
+        assertEquals(WatchMode.KIDS, state.activeMode)
+        if (!isCurfew) {
+            assertFalse(state.isKidsLockedOut)
+            assertFalse(state.isNetworkBlocked)
+            assertEquals(prefs.watchLimitSeconds, state.kidsRemainingSeconds)
+        }
+    }
+
+    @Test
+    fun `tv child role toggles network off when 1h limit expires and restores on family or break end`() = runBlocking {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val isCurfew = hour >= GuardPreferences.CURFEW_START_HOUR || hour < GuardPreferences.CURFEW_END_HOUR
+        if (isCurfew) return@runBlocking
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = GuardPreferences(context, forceTvDeviceForTest = true).apply {
+            activeMode = WatchMode.KIDS
+            watchLimitMinutes = 60
+            breakDurationMinutes = 60
+            kidsRemainingSeconds = 2
+            isKidsLockedOut = false
+            lockReason = LockReason.NONE
+            breakUnlockAtMillis = 0L
+        }
+        val repo = WatchGuardRepository(context, prefs, FakeWatchDao())
+
+        // Tick 1: 2 -> 1s remaining, network stays open
+        repo.onTick()
+        assertFalse(repo.guardState.value.isNetworkBlocked)
+        assertFalse(repo.guardState.value.isKidsLockedOut)
+
+        // Tick 2: 1 -> 0s remaining, 1-hour limit reached -> network blocked
+        repo.onTick()
+        assertTrue(repo.guardState.value.isKidsLockedOut)
+        assertTrue(repo.guardState.value.isNetworkBlocked)
+        assertEquals(LockReason.ONE_HOUR_LIMIT, repo.guardState.value.lockReason)
+        assertTrue(repo.guardState.value.breakRemainingSeconds > 0)
+
+        // Switching to Family immediately restores network
+        repo.switchToFamilyMode()
+        assertEquals(WatchMode.FAMILY, repo.guardState.value.activeMode)
+        assertFalse(repo.guardState.value.isNetworkBlocked)
+        assertFalse(repo.guardState.value.isKidsLockedOut)
     }
 }

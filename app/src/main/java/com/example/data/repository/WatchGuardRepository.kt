@@ -2,17 +2,23 @@ package com.example.data.repository
 
 import android.content.Context
 import android.net.VpnService
+import android.os.PowerManager
 import com.example.data.local.GuardPreferences
 import com.example.data.local.WatchDao
 import com.example.data.local.WatchSessionEntity
 import com.example.data.model.DailyUsagePoint
+import com.example.data.model.DeviceRole
 import com.example.data.model.GuardState
 import com.example.data.model.LockReason
 import com.example.data.model.PinVerifyResult
 import com.example.data.model.WatchMode
 import com.example.data.model.WeeklyReportUiState
 import com.example.data.security.PinCryptoHelper
+import com.example.service.BreakUnlockAlarmScheduler
+import com.example.service.KidShieldVpnService
+import com.example.service.TvLockOverlayController
 import com.example.service.TvPowerController
+import com.example.service.WatchGuardForegroundService
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -45,7 +51,6 @@ class WatchGuardRepository(
 
     private var activeSessionId: Long = prefs.activeSessionId
     private var activeSessionMode: WatchMode? = null
-    private var activeSessionStartMillis: Long = 0L
     private var activeSessionDurationSeconds: Int = 0
     private var isParentUnlockedInApp: Boolean = false
 
@@ -87,40 +92,110 @@ class WatchGuardRepository(
         _guardState.value = _guardState.value.copy(isDeviceAdminActive = active)
     }
 
+    fun refreshOverlayPermissionState() {
+        val granted = TvLockOverlayController.canDrawOverlays(context)
+        _guardState.value = _guardState.value.copy(isOverlayPermissionGranted = granted)
+    }
+
     suspend fun onTick() {
         mutex.withLock {
             val nowMillis = System.currentTimeMillis()
             val cal = Calendar.getInstance().apply { timeInMillis = nowMillis }
+
+            // Phone / Parent Remote role NEVER runs the TV timer, NEVER locks out, NEVER cuts phone VPN
+            if (prefs.deviceRole == DeviceRole.PARENT_REMOTE) {
+                if (activeSessionId > 0L) {
+                    closeActiveSessionLocked("PHONE_REMOTE", nowMillis)
+                }
+                prefs.isKidsLockedOut = false
+                prefs.lockReason = LockReason.NONE
+                prefs.breakUnlockAtMillis = 0L
+                prefs.isTimerPaused = false
+                prefs.isTvStandbyBlackout = false
+                prefs.isAudioMutedByLockout = false
+                BreakUnlockAlarmScheduler.cancel(context)
+                KidShieldVpnService.stopBlock(context)
+                publishStateLocked(
+                    nowMillis = nowMillis,
+                    cal = cal,
+                    mode = WatchMode.FAMILY,
+                    remaining = prefs.watchLimitSeconds,
+                    lockedOut = false,
+                    reason = LockReason.NONE,
+                    paused = false,
+                    breakUnlockAtMillis = 0L
+                )
+                return@withLock
+            }
+
             val hour = cal.get(Calendar.HOUR_OF_DAY)
             val isCurfew = isCurfewHour(hour)
 
-            var mode = prefs.activeMode
+            val mode = prefs.activeMode
             var remaining = prefs.kidsRemainingSeconds
             var lockedOut = prefs.isKidsLockedOut
             var reason = prefs.lockReason
-            val paused = prefs.isTimerPaused
+            var paused = prefs.isTimerPaused
+            var breakUnlockAt = prefs.breakUnlockAtMillis
 
             if (mode == WatchMode.KIDS) {
                 if (isCurfew) {
                     if (!lockedOut || reason != LockReason.BEDTIME_CURFEW) {
                         lockedOut = true
                         reason = LockReason.BEDTIME_CURFEW
+                        paused = false
                         prefs.isKidsLockedOut = true
                         prefs.lockReason = LockReason.BEDTIME_CURFEW
                         prefs.isTimerPaused = false
                         closeActiveSessionLocked("CURFEW_21H", nowMillis)
+                        onEnteredLockoutEffectsLocked(
+                            alarmUnlockAtMillis = BreakUnlockAlarmScheduler.computeNextCurfewEndMillis(nowMillis)
+                        )
                     }
                 } else {
-                    // Outside curfew hours: if lockReason was BEDTIME_CURFEW, lift it cleanly if quota > 0
+                    // Outside curfew hours: if previously locked due to curfew, either resume waiting for remaining break or auto-unlock!
                     if (lockedOut && reason == LockReason.BEDTIME_CURFEW) {
-                        if (remaining > 0) {
-                            lockedOut = false
-                            reason = LockReason.NONE
-                            prefs.isKidsLockedOut = false
-                            prefs.lockReason = LockReason.NONE
-                        } else {
+                        if (breakUnlockAt > nowMillis) {
                             reason = LockReason.ONE_HOUR_LIMIT
                             prefs.lockReason = LockReason.ONE_HOUR_LIMIT
+                            BreakUnlockAlarmScheduler.scheduleBreakEnd(context, breakUnlockAt)
+                        } else {
+                            lockedOut = false
+                            reason = LockReason.NONE
+                            breakUnlockAt = 0L
+                            if (remaining <= 0) {
+                                remaining = prefs.watchLimitSeconds
+                                prefs.kidsRemainingSeconds = remaining
+                            }
+                            prefs.isKidsLockedOut = false
+                            prefs.lockReason = LockReason.NONE
+                            prefs.breakUnlockAtMillis = 0L
+                            onExitedLockoutEffectsLocked()
+                        }
+                    }
+
+                    // Active 1h cooldown break recovery
+                    if (lockedOut && reason == LockReason.ONE_HOUR_LIMIT) {
+                        if (breakUnlockAt <= 0L) {
+                            breakUnlockAt = nowMillis + prefs.breakDurationSeconds * 1000L
+                            prefs.breakUnlockAtMillis = breakUnlockAt
+                            BreakUnlockAlarmScheduler.scheduleBreakEnd(context, breakUnlockAt)
+                        }
+                        if (nowMillis >= breakUnlockAt) {
+                            // 1h cooldown completed -> automatically restore network & start fresh default Kids session!
+                            lockedOut = false
+                            reason = LockReason.NONE
+                            paused = false
+                            breakUnlockAt = 0L
+                            remaining = prefs.watchLimitSeconds
+                            prefs.activeMode = WatchMode.KIDS
+                            prefs.isKidsLockedOut = false
+                            prefs.lockReason = LockReason.NONE
+                            prefs.isTimerPaused = false
+                            prefs.breakUnlockAtMillis = 0L
+                            prefs.kidsRemainingSeconds = remaining
+                            prefs.isTvStandbyBlackout = false
+                            onExitedLockoutEffectsLocked()
                         }
                     }
 
@@ -128,23 +203,29 @@ class WatchGuardRepository(
                         if (remaining <= 0) {
                             lockedOut = true
                             reason = LockReason.ONE_HOUR_LIMIT
+                            paused = false
+                            breakUnlockAt = nowMillis + prefs.breakDurationSeconds * 1000L
                             prefs.isKidsLockedOut = true
                             prefs.lockReason = LockReason.ONE_HOUR_LIMIT
                             prefs.isTimerPaused = false
+                            prefs.breakUnlockAtMillis = breakUnlockAt
                             closeActiveSessionLocked("LIMIT_1H", nowMillis)
-                        } else if (!paused) {
+                            onEnteredLockoutEffectsLocked(alarmUnlockAtMillis = breakUnlockAt)
+                        } else if (!paused && isDisplayInteractive()) {
                             remaining -= 1
                             prefs.kidsRemainingSeconds = remaining
                             ensureAndIncrementSessionLocked(WatchMode.KIDS, nowMillis)
                             if (remaining <= 0) {
                                 lockedOut = true
                                 reason = LockReason.ONE_HOUR_LIMIT
+                                breakUnlockAt = nowMillis + prefs.breakDurationSeconds * 1000L
                                 prefs.isKidsLockedOut = true
                                 prefs.lockReason = LockReason.ONE_HOUR_LIMIT
+                                prefs.breakUnlockAtMillis = breakUnlockAt
                                 closeActiveSessionLocked("LIMIT_1H", nowMillis)
+                                onEnteredLockoutEffectsLocked(alarmUnlockAtMillis = breakUnlockAt)
                             }
-                        } else {
-                            // Paused in Kids Mode -> close active session so paused time isn't logged
+                        } else if (paused) {
                             closeActiveSessionLocked("PAUSED", nowMillis)
                         }
                     }
@@ -154,7 +235,16 @@ class WatchGuardRepository(
                 ensureAndIncrementSessionLocked(WatchMode.FAMILY, nowMillis)
             }
 
-            publishStateLocked(nowMillis, cal, mode, remaining, lockedOut, reason, paused)
+            publishStateLocked(
+                nowMillis = nowMillis,
+                cal = cal,
+                mode = mode,
+                remaining = remaining,
+                lockedOut = lockedOut,
+                reason = reason,
+                paused = paused,
+                breakUnlockAtMillis = breakUnlockAt
+            )
         }
     }
 
@@ -167,9 +257,7 @@ class WatchGuardRepository(
     private suspend fun restoreOrEvaluateStateLocked(isBoot: Boolean) {
         val nowMillis = System.currentTimeMillis()
         val cal = Calendar.getInstance().apply { timeInMillis = nowMillis }
-        val hour = cal.get(Calendar.HOUR_OF_DAY)
 
-        // Close any leftover ACTIVE sessions from before process kill / reboot
         watchDao.closeStaleActiveSessions(
             reason = if (isBoot) "BOOT_LOCKED" else "PAUSED",
             endedAt = nowMillis
@@ -179,6 +267,28 @@ class WatchGuardRepository(
         activeSessionMode = null
         activeSessionDurationSeconds = 0
 
+        if (prefs.deviceRole == DeviceRole.PARENT_REMOTE) {
+            prefs.isKidsLockedOut = false
+            prefs.lockReason = LockReason.NONE
+            prefs.breakUnlockAtMillis = 0L
+            prefs.isTimerPaused = false
+            prefs.isTvStandbyBlackout = false
+            prefs.isAudioMutedByLockout = false
+            BreakUnlockAlarmScheduler.cancel(context)
+            KidShieldVpnService.stopBlock(context)
+            publishStateLocked(
+                nowMillis = nowMillis,
+                cal = cal,
+                mode = WatchMode.FAMILY,
+                remaining = prefs.watchLimitSeconds,
+                lockedOut = false,
+                reason = LockReason.NONE,
+                paused = false,
+                breakUnlockAtMillis = 0L
+            )
+            return
+        }
+
         if (isBoot) {
             prefs.isTvStandbyBlackout = false
             if (prefs.lockToKidsOnBoot) {
@@ -187,10 +297,12 @@ class WatchGuardRepository(
             }
         }
 
+        val hour = cal.get(Calendar.HOUR_OF_DAY)
         val mode = prefs.activeMode
         var remaining = prefs.kidsRemainingSeconds
         var lockedOut = prefs.isKidsLockedOut
         var reason = prefs.lockReason
+        var breakUnlockAt = prefs.breakUnlockAtMillis
 
         if (mode == WatchMode.KIDS) {
             if (isCurfewHour(hour)) {
@@ -198,18 +310,62 @@ class WatchGuardRepository(
                 reason = LockReason.BEDTIME_CURFEW
                 prefs.isKidsLockedOut = true
                 prefs.lockReason = LockReason.BEDTIME_CURFEW
-            } else if (remaining <= 0 || (lockedOut && reason == LockReason.ONE_HOUR_LIMIT)) {
-                // Critical anti-reboot guarantee: NEVER reset 1h limit on reboot!
-                lockedOut = true
-                reason = LockReason.ONE_HOUR_LIMIT
-                prefs.isKidsLockedOut = true
-                prefs.lockReason = LockReason.ONE_HOUR_LIMIT
-            } else if (lockedOut && reason == LockReason.BEDTIME_CURFEW) {
-                lockedOut = false
-                reason = LockReason.NONE
-                prefs.isKidsLockedOut = false
-                prefs.lockReason = LockReason.NONE
+                BreakUnlockAlarmScheduler.scheduleBreakEnd(
+                    context,
+                    BreakUnlockAlarmScheduler.computeNextCurfewEndMillis(nowMillis)
+                )
+            } else {
+                if (lockedOut && reason == LockReason.BEDTIME_CURFEW) {
+                    if (breakUnlockAt > nowMillis) {
+                        reason = LockReason.ONE_HOUR_LIMIT
+                        prefs.lockReason = LockReason.ONE_HOUR_LIMIT
+                        BreakUnlockAlarmScheduler.scheduleBreakEnd(context, breakUnlockAt)
+                    } else {
+                        lockedOut = false
+                        reason = LockReason.NONE
+                        breakUnlockAt = 0L
+                        if (remaining <= 0) {
+                            remaining = prefs.watchLimitSeconds
+                            prefs.kidsRemainingSeconds = remaining
+                        }
+                        prefs.isKidsLockedOut = false
+                        prefs.lockReason = LockReason.NONE
+                        prefs.breakUnlockAtMillis = 0L
+                        TvPowerController.restoreAudioAfterLockout(context, prefs)
+                        BreakUnlockAlarmScheduler.cancel(context)
+                    }
+                }
+
+                if (remaining <= 0 || (lockedOut && reason == LockReason.ONE_HOUR_LIMIT)) {
+                    if (breakUnlockAt > 0L && nowMillis >= breakUnlockAt) {
+                        // Cooldown already finished while device was off/restarting -> auto-unlock in default Kids Mode!
+                        lockedOut = false
+                        reason = LockReason.NONE
+                        breakUnlockAt = 0L
+                        remaining = prefs.watchLimitSeconds
+                        prefs.activeMode = WatchMode.KIDS
+                        prefs.isKidsLockedOut = false
+                        prefs.lockReason = LockReason.NONE
+                        prefs.breakUnlockAtMillis = 0L
+                        prefs.kidsRemainingSeconds = remaining
+                        TvPowerController.restoreAudioAfterLockout(context, prefs)
+                        BreakUnlockAlarmScheduler.cancel(context)
+                    } else {
+                        if (breakUnlockAt <= 0L) {
+                            breakUnlockAt = nowMillis + prefs.breakDurationSeconds * 1000L
+                            prefs.breakUnlockAtMillis = breakUnlockAt
+                        }
+                        lockedOut = true
+                        reason = LockReason.ONE_HOUR_LIMIT
+                        prefs.isKidsLockedOut = true
+                        prefs.lockReason = LockReason.ONE_HOUR_LIMIT
+                        BreakUnlockAlarmScheduler.scheduleBreakEnd(context, breakUnlockAt)
+                    }
+                }
             }
+        } else {
+            TvPowerController.restoreAudioAfterLockout(context, prefs)
+            BreakUnlockAlarmScheduler.cancel(context)
         }
 
         publishStateLocked(
@@ -219,8 +375,34 @@ class WatchGuardRepository(
             remaining = remaining,
             lockedOut = lockedOut,
             reason = reason,
-            paused = prefs.isTimerPaused
+            paused = prefs.isTimerPaused,
+            breakUnlockAtMillis = breakUnlockAt
         )
+    }
+
+    private fun isDisplayInteractive(): Boolean {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return runCatching { pm.isInteractive }.getOrDefault(true)
+    }
+
+    private fun onEnteredLockoutEffectsLocked(alarmUnlockAtMillis: Long = 0L) {
+        if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) return
+        TvPowerController.muteForLockout(context, prefs)
+        if (alarmUnlockAtMillis > System.currentTimeMillis()) {
+            BreakUnlockAlarmScheduler.scheduleBreakEnd(context, alarmUnlockAtMillis)
+        }
+        if (prefs.autoSleepOnLockout) {
+            TvPowerController.turnOffTvOrStandby(context)
+        }
+        WatchGuardForegroundService.bringLockoutToFront(context)
+        syncTvEnforcementImmediatelyLocked()
+    }
+
+    private fun onExitedLockoutEffectsLocked() {
+        BreakUnlockAlarmScheduler.cancel(context)
+        TvPowerController.restoreAudioAfterLockout(context, prefs)
+        KidShieldVpnService.stopBlock(context)
+        syncTvEnforcementImmediatelyLocked()
     }
 
     suspend fun setupPin(pin: String): Boolean = mutex.withLock {
@@ -267,61 +449,141 @@ class WatchGuardRepository(
         }
     }
 
+    suspend fun setDeviceRole(role: DeviceRole) = mutex.withLock {
+        val now = System.currentTimeMillis()
+        closeActiveSessionLocked("ROLE_CHANGED", now)
+        prefs.deviceRole = role
+        if (prefs.deviceRole == DeviceRole.PARENT_REMOTE) {
+            prefs.tvServerEnabled = false
+            prefs.isKidsLockedOut = false
+            prefs.lockReason = LockReason.NONE
+            prefs.breakUnlockAtMillis = 0L
+            prefs.isTimerPaused = false
+            prefs.isTvStandbyBlackout = false
+            prefs.isAudioMutedByLockout = false
+            BreakUnlockAlarmScheduler.cancel(context)
+            KidShieldVpnService.stopBlock(context)
+        } else {
+            prefs.tvServerEnabled = true
+            prefs.activeMode = WatchMode.KIDS
+            isParentUnlockedInApp = false
+        }
+        restoreOrEvaluateStateLocked(isBoot = false)
+    }
+
     suspend fun switchToFamilyMode() = mutex.withLock {
+        if (prefs.deviceRole != DeviceRole.TV_GUARD) return@withLock
         val now = System.currentTimeMillis()
         closeActiveSessionLocked("SWITCHED_MODE", now)
         prefs.activeMode = WatchMode.FAMILY
         prefs.isTimerPaused = false
+        prefs.isKidsLockedOut = false
+        prefs.lockReason = LockReason.NONE
+        prefs.breakUnlockAtMillis = 0L
         prefs.isTvStandbyBlackout = false
         isParentUnlockedInApp = true
         refreshSnapshotLocked()
+        onExitedLockoutEffectsLocked()
     }
 
-    suspend fun switchToKidsMode() = mutex.withLock {
+    suspend fun switchToKidsMode(resetIfLocked: Boolean = true) = mutex.withLock {
+        if (prefs.deviceRole != DeviceRole.TV_GUARD) return@withLock
         val now = System.currentTimeMillis()
         closeActiveSessionLocked("SWITCHED_MODE", now)
         prefs.activeMode = WatchMode.KIDS
         prefs.isTimerPaused = false
+        prefs.isTvStandbyBlackout = false
         isParentUnlockedInApp = false
+        if (resetIfLocked && (prefs.isKidsLockedOut || prefs.kidsRemainingSeconds <= 0)) {
+            prefs.kidsRemainingSeconds = prefs.watchLimitSeconds
+            prefs.isKidsLockedOut = false
+            prefs.lockReason = LockReason.NONE
+            prefs.breakUnlockAtMillis = 0L
+            TvPowerController.restoreAudioAfterLockout(context, prefs)
+            BreakUnlockAlarmScheduler.cancel(context)
+        }
         restoreOrEvaluateStateLocked(isBoot = false)
+        syncTvEnforcementImmediatelyLocked()
     }
 
     suspend fun grantNewKidsOneHourSession() = mutex.withLock {
+        if (prefs.deviceRole != DeviceRole.TV_GUARD) return@withLock
         val now = System.currentTimeMillis()
-        closeActiveSessionLocked("SWITCHED_MODE", now)
+        closeActiveSessionLocked("GRANTED_NEW_SESSION", now)
         prefs.activeMode = WatchMode.KIDS
-        prefs.kidsRemainingSeconds = GuardPreferences.DEFAULT_SESSION_LIMIT_SECONDS
+        prefs.kidsRemainingSeconds = prefs.watchLimitSeconds
         prefs.isKidsLockedOut = false
         prefs.lockReason = LockReason.NONE
+        prefs.breakUnlockAtMillis = 0L
         prefs.isTimerPaused = false
         prefs.isTvStandbyBlackout = false
+        TvPowerController.restoreAudioAfterLockout(context, prefs)
+        BreakUnlockAlarmScheduler.cancel(context)
         restoreOrEvaluateStateLocked(isBoot = false)
+        syncTvEnforcementImmediatelyLocked()
     }
 
     suspend fun turnOffTvRemotely(): Boolean = mutex.withLock {
+        if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) return@withLock false
         val now = System.currentTimeMillis()
         closeActiveSessionLocked("REMOTE_POWER_OFF", now)
         prefs.activeMode = WatchMode.KIDS
         prefs.isTimerPaused = true
         prefs.isTvStandbyBlackout = true
         isParentUnlockedInApp = false
+        TvPowerController.muteForLockout(context, prefs)
         val hwSleep = TvPowerController.turnOffTvOrStandby(context)
         refreshSnapshotLocked()
+        syncTvEnforcementImmediatelyLocked()
         hwSleep
     }
 
     suspend fun wakeTvFromStandby() = mutex.withLock {
+        if (prefs.deviceRole != DeviceRole.TV_GUARD) return@withLock
         prefs.isTvStandbyBlackout = false
         prefs.isTimerPaused = false
+        if (prefs.isKidsLockedOut || prefs.kidsRemainingSeconds <= 0) {
+            prefs.kidsRemainingSeconds = prefs.watchLimitSeconds
+            prefs.isKidsLockedOut = false
+            prefs.lockReason = LockReason.NONE
+            prefs.breakUnlockAtMillis = 0L
+        }
+        TvPowerController.restoreAudioAfterLockout(context, prefs)
+        BreakUnlockAlarmScheduler.cancel(context)
         restoreOrEvaluateStateLocked(isBoot = false)
+        syncTvEnforcementImmediatelyLocked()
     }
 
     suspend fun toggleKidsTimerPaused() = mutex.withLock {
-        if (prefs.activeMode != WatchMode.KIDS || prefs.isKidsLockedOut) return@withLock
+        if (prefs.deviceRole != DeviceRole.TV_GUARD ||
+            prefs.activeMode != WatchMode.KIDS ||
+            prefs.isKidsLockedOut
+        ) return@withLock
         val newPaused = !prefs.isTimerPaused
         prefs.isTimerPaused = newPaused
         if (newPaused) {
             closeActiveSessionLocked("PAUSED", System.currentTimeMillis())
+            TvPowerController.muteForLockout(context, prefs)
+        } else {
+            TvPowerController.restoreAudioAfterLockout(context, prefs)
+        }
+        refreshSnapshotLocked()
+        syncTvEnforcementImmediatelyLocked()
+    }
+
+    private fun syncTvEnforcementImmediatelyLocked() {
+        if (prefs.isTvDevice && prefs.deviceRole == DeviceRole.TV_GUARD) {
+            WatchGuardForegroundService.syncOverlayImmediately(context)
+        } else {
+            KidShieldVpnService.stopBlock(context)
+        }
+    }
+
+    suspend fun setWatchAndBreakMinutes(watchMinutes: Int, breakMinutes: Int) = mutex.withLock {
+        prefs.watchLimitMinutes = watchMinutes
+        prefs.breakDurationMinutes = breakMinutes
+        if (!prefs.isKidsLockedOut) {
+            prefs.kidsRemainingSeconds = minOf(prefs.kidsRemainingSeconds, prefs.watchLimitSeconds)
         }
         refreshSnapshotLocked()
     }
@@ -336,21 +598,42 @@ class WatchGuardRepository(
         refreshSnapshotLocked()
     }
 
+    suspend fun setAutoSleepOnLockout(enabled: Boolean) = mutex.withLock {
+        prefs.autoSleepOnLockout = enabled
+        refreshSnapshotLocked()
+    }
+
+    suspend fun setRequirePinForPairedPhone(enabled: Boolean) = mutex.withLock {
+        prefs.requirePinForPairedPhone = enabled
+        refreshSnapshotLocked()
+    }
+
     suspend fun setTvServerEnabled(enabled: Boolean) = mutex.withLock {
         prefs.tvServerEnabled = enabled
         refreshSnapshotLocked()
     }
 
-    fun saveLastRemoteTv(host: String, port: Int) {
+    fun saveLastRemoteTv(host: String, port: Int, pairToken: String = "") {
         prefs.lastRemoteTvHost = host
         prefs.lastRemoteTvPort = port
+        if (pairToken.isNotBlank()) {
+            prefs.lastRemotePairToken = pairToken
+        }
         _guardState.value = _guardState.value.copy(
             lastRemoteTvHost = host.trim(),
-            lastRemoteTvPort = port
+            lastRemoteTvPort = port,
+            lastRemotePairToken = if (pairToken.isNotBlank()) pairToken else prefs.lastRemotePairToken
         )
     }
 
     fun getPairingCode(): String = prefs.pairingCode
+
+    fun getOrEnsurePairToken(): String = prefs.tvPairToken
+
+    fun isValidPairToken(token: String?): Boolean {
+        if (token.isNullOrBlank()) return false
+        return token == prefs.tvPairToken
+    }
 
     suspend fun regeneratePairingCode() = mutex.withLock {
         prefs.regeneratePairingCode()
@@ -379,7 +662,6 @@ class WatchGuardRepository(
             activeSessionId = id
             prefs.activeSessionId = id
             activeSessionMode = mode
-            activeSessionStartMillis = nowMillis
             activeSessionDurationSeconds = 1
         } else {
             activeSessionDurationSeconds += 1
@@ -424,7 +706,8 @@ class WatchGuardRepository(
             remaining = prefs.kidsRemainingSeconds,
             lockedOut = prefs.isKidsLockedOut,
             reason = prefs.lockReason,
-            paused = prefs.isTimerPaused
+            paused = prefs.isTimerPaused,
+            breakUnlockAtMillis = prefs.breakUnlockAtMillis
         )
     }
 
@@ -435,29 +718,45 @@ class WatchGuardRepository(
         remaining: Int,
         lockedOut: Boolean,
         reason: LockReason,
-        paused: Boolean
+        paused: Boolean,
+        breakUnlockAtMillis: Long
     ) {
+        val role = prefs.deviceRole
+        val isTvGuard = role == DeviceRole.TV_GUARD
         val hour = cal.get(Calendar.HOUR_OF_DAY)
         val secondsUntilCurfew = computeSecondsUntilCurfew(cal)
-        val effectiveRemaining = if (isCurfewHour(hour) || lockedOut) {
+        val effectiveRemaining = if (!isTvGuard || isCurfewHour(hour) || lockedOut) {
             0
         } else {
             minOf(remaining, secondsUntilCurfew)
         }
-        val networkBlocked = mode == WatchMode.KIDS && (lockedOut || paused || isCurfewHour(hour))
+        val breakRemaining = if (isTvGuard && lockedOut && reason == LockReason.ONE_HOUR_LIMIT && breakUnlockAtMillis > nowMillis) {
+            ((breakUnlockAtMillis - nowMillis + 999L) / 1000L).toInt().coerceAtLeast(0)
+        } else {
+            0
+        }
+        val networkBlocked = isTvGuard && mode == WatchMode.KIDS && (lockedOut || paused || isCurfewHour(hour))
         val vpnGranted = VpnService.prepare(context) == null
+        val overlayGranted = TvLockOverlayController.canDrawOverlays(context)
         val cooldownLeft = ((prefs.pinCooldownUntilMillis - nowMillis) / 1000L).toInt().coerceAtLeast(0)
 
         _guardState.value = GuardState(
-            activeMode = mode,
+            deviceRole = role,
+            activeMode = if (isTvGuard) mode else WatchMode.FAMILY,
             isPinConfigured = prefs.isPinConfigured,
             kidsRemainingSeconds = remaining,
-            sessionLimitSeconds = GuardPreferences.DEFAULT_SESSION_LIMIT_SECONDS,
-            isKidsLockedOut = lockedOut,
-            lockReason = reason,
-            isTimerPaused = paused,
+            sessionLimitSeconds = prefs.watchLimitSeconds,
+            watchLimitMinutes = prefs.watchLimitMinutes,
+            breakDurationMinutes = prefs.breakDurationMinutes,
+            breakRemainingSeconds = breakRemaining,
+            isKidsLockedOut = isTvGuard && lockedOut,
+            lockReason = if (isTvGuard) reason else LockReason.NONE,
+            isTimerPaused = isTvGuard && paused,
             isNetworkBlocked = networkBlocked,
             isVpnPermissionGranted = vpnGranted,
+            isOverlayPermissionGranted = overlayGranted,
+            autoSleepOnLockout = prefs.autoSleepOnLockout,
+            requirePinForPairedPhone = prefs.requirePinForPairedPhone,
             curfewStartHour = GuardPreferences.CURFEW_START_HOUR,
             curfewEndHour = GuardPreferences.CURFEW_END_HOUR,
             shuffledKeypadEnabled = prefs.shuffledKeypadEnabled,
@@ -470,55 +769,82 @@ class WatchGuardRepository(
             isParentUnlockedInApp = isParentUnlockedInApp,
             pinCooldownRemainingSeconds = cooldownLeft,
             isTvDevice = prefs.isTvDevice,
-            tvServerEnabled = prefs.tvServerEnabled,
+            tvServerEnabled = isTvGuard && prefs.tvServerEnabled,
             tvLocalIp = com.example.remote.TvRemoteServer.getLocalIpv4Address(),
             tvServerPort = activeServerPort,
             pairingCode = prefs.pairingCode,
             isDeviceAdminActive = TvPowerController.isDeviceAdminActive(context),
-            isTvStandbyBlackout = prefs.isTvStandbyBlackout,
+            isTvStandbyBlackout = isTvGuard && prefs.isTvStandbyBlackout,
             lastRemoteTvHost = prefs.lastRemoteTvHost,
-            lastRemoteTvPort = prefs.lastRemoteTvPort
+            lastRemoteTvPort = prefs.lastRemoteTvPort,
+            lastRemotePairToken = prefs.lastRemotePairToken
         )
     }
 
     private fun buildInitialGuardState(): GuardState {
         val nowMillis = System.currentTimeMillis()
         val cal = Calendar.getInstance().apply { timeInMillis = nowMillis }
+        val role = prefs.deviceRole
+        val isTvGuard = role == DeviceRole.TV_GUARD
         val hour = cal.get(Calendar.HOUR_OF_DAY)
-        val mode = prefs.activeMode
+        val mode = if (isTvGuard) prefs.activeMode else WatchMode.FAMILY
         val remaining = prefs.kidsRemainingSeconds
         val curfewNow = isCurfewHour(hour)
-        val locked = prefs.isKidsLockedOut || (mode == WatchMode.KIDS && (curfewNow || remaining <= 0))
+        val breakUnlockAt = prefs.breakUnlockAtMillis
+        val breakElapsed = prefs.isKidsLockedOut &&
+            prefs.lockReason == LockReason.ONE_HOUR_LIMIT &&
+            breakUnlockAt > 0L &&
+            nowMillis >= breakUnlockAt
+        val locked = isTvGuard &&
+            mode == WatchMode.KIDS &&
+            !breakElapsed &&
+            (prefs.isKidsLockedOut || curfewNow || remaining <= 0)
         val reason = when {
+            !isTvGuard -> LockReason.NONE
             mode == WatchMode.KIDS && curfewNow -> LockReason.BEDTIME_CURFEW
-            mode == WatchMode.KIDS && remaining <= 0 -> LockReason.ONE_HOUR_LIMIT
+            locked && (prefs.lockReason == LockReason.ONE_HOUR_LIMIT || remaining <= 0) -> LockReason.ONE_HOUR_LIMIT
             else -> prefs.lockReason
         }
-        val networkBlocked = mode == WatchMode.KIDS && (locked || prefs.isTimerPaused || curfewNow)
+        val breakRemaining = if (locked && reason == LockReason.ONE_HOUR_LIMIT && breakUnlockAt > nowMillis) {
+            ((breakUnlockAt - nowMillis + 999L) / 1000L).toInt().coerceAtLeast(0)
+        } else {
+            0
+        }
+        val networkBlocked = isTvGuard && mode == WatchMode.KIDS && (locked || prefs.isTimerPaused || curfewNow)
+
         return GuardState(
+            deviceRole = role,
             activeMode = mode,
             isPinConfigured = prefs.isPinConfigured,
             kidsRemainingSeconds = remaining,
+            sessionLimitSeconds = prefs.watchLimitSeconds,
+            watchLimitMinutes = prefs.watchLimitMinutes,
+            breakDurationMinutes = prefs.breakDurationMinutes,
+            breakRemainingSeconds = breakRemaining,
             isKidsLockedOut = locked,
             lockReason = reason,
-            isTimerPaused = prefs.isTimerPaused,
+            isTimerPaused = isTvGuard && prefs.isTimerPaused,
             isNetworkBlocked = networkBlocked,
             isVpnPermissionGranted = VpnService.prepare(context) == null,
+            isOverlayPermissionGranted = TvLockOverlayController.canDrawOverlays(context),
+            autoSleepOnLockout = prefs.autoSleepOnLockout,
+            requirePinForPairedPhone = prefs.requirePinForPairedPhone,
             shuffledKeypadEnabled = prefs.shuffledKeypadEnabled,
             lockToKidsOnBoot = prefs.lockToKidsOnBoot,
             currentHour24 = hour,
             currentClockFormatted = formatClock(nowMillis),
             secondsUntilCurfew = computeSecondsUntilCurfew(cal),
-            effectiveRemainingSeconds = if (locked) 0 else minOf(remaining, computeSecondsUntilCurfew(cal)),
+            effectiveRemainingSeconds = if (!isTvGuard || locked) 0 else minOf(remaining, computeSecondsUntilCurfew(cal)),
             isTvDevice = prefs.isTvDevice,
-            tvServerEnabled = prefs.tvServerEnabled,
+            tvServerEnabled = isTvGuard && prefs.tvServerEnabled,
             tvLocalIp = com.example.remote.TvRemoteServer.getLocalIpv4Address(),
             tvServerPort = activeServerPort,
             pairingCode = prefs.pairingCode,
             isDeviceAdminActive = TvPowerController.isDeviceAdminActive(context),
-            isTvStandbyBlackout = prefs.isTvStandbyBlackout,
+            isTvStandbyBlackout = isTvGuard && prefs.isTvStandbyBlackout,
             lastRemoteTvHost = prefs.lastRemoteTvHost,
-            lastRemoteTvPort = prefs.lastRemoteTvPort
+            lastRemoteTvPort = prefs.lastRemoteTvPort,
+            lastRemotePairToken = prefs.lastRemotePairToken
         )
     }
 
@@ -538,7 +864,7 @@ class WatchGuardRepository(
                 dateKey = dateKey,
                 dayLabel = vietnameseShortDay(cal.get(Calendar.DAY_OF_WEEK), offset == 0),
                 fullDateLabel = formatShortDate(cal.timeInMillis),
-                kidsMinutes = (kidsSec + 59) / 60, // round up partial minute if > 0, 0 -> 0
+                kidsMinutes = (kidsSec + 59) / 60,
                 familyMinutes = (familySec + 59) / 60,
                 blockEventsCount = blocks,
                 sessions = daySessions

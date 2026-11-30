@@ -8,16 +8,21 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.KidShieldApp
 import com.example.MainActivity
 import com.example.R
+import com.example.data.local.GuardPreferences
+import com.example.data.model.DeviceRole
 import com.example.data.model.GuardState
 import com.example.data.model.LockReason
 import com.example.data.model.WatchMode
 import com.example.remote.TvRemoteServer
+import com.example.ui.components.formatMinutesSeconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,19 +35,43 @@ import kotlinx.coroutines.launch
 class WatchGuardForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var tickerJob: Job? = null
     private var reportWarmJob: Job? = null
     private var lastBlockedState: Boolean? = null
+    private var lastLockoutForegroundPushMs: Long = 0L
     private var tvRemoteServer: TvRemoteServer? = null
+    private var lockOverlayController: TvLockOverlayController? = null
 
     override fun onCreate() {
         super.onCreate()
         ensureChannel()
+        lockOverlayController = TvLockOverlayController(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val repo = (application as KidShieldApp).repository
-        startForeground(NOTIF_ID, buildNotification(repo.guardState.value))
+        val initialState = repo.guardState.value
+        startForeground(NOTIF_ID, buildNotification(initialState))
+
+        if (!initialState.isTvDevice || initialState.deviceRole != DeviceRole.TV_GUARD) {
+            KidShieldVpnService.stopBlock(this)
+            mainHandler.post { lockOverlayController?.hide() }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (intent?.action == ACTION_SYNC_OVERLAY_ONLY) {
+            syncVpnBlockState(initialState)
+            syncOverlayOnMainThread(initialState)
+            return START_STICKY
+        }
 
         if (tvRemoteServer == null) {
             tvRemoteServer = TvRemoteServer(this, repo)
@@ -61,6 +90,7 @@ class WatchGuardForegroundService : Service() {
                     repo.onTick()
                     val state = repo.guardState.value
                     syncVpnBlockState(state)
+                    syncOverlayOnMainThread(state)
                     syncRemoteServerState(state, repo)
                     if (tickCount % 5 == 0 || lastBlockedState != state.isNetworkBlocked) {
                         updateNotification(state)
@@ -75,24 +105,52 @@ class WatchGuardForegroundService : Service() {
 
     private fun syncRemoteServerState(state: GuardState, repo: com.example.data.repository.WatchGuardRepository) {
         val server = tvRemoteServer ?: return
-        if (state.tvServerEnabled && !server.isRunning) {
+        if (state.deviceRole == DeviceRole.TV_GUARD && state.tvServerEnabled && !server.isRunning) {
             server.start()
             repo.updateServerPort(server.listeningPort)
-        } else if (!state.tvServerEnabled && server.isRunning) {
+        } else if ((state.deviceRole != DeviceRole.TV_GUARD || !state.tvServerEnabled) && server.isRunning) {
             server.stop()
         }
     }
 
     private fun syncVpnBlockState(state: GuardState) {
+        if (!state.isTvDevice || state.deviceRole == DeviceRole.PARENT_REMOTE) {
+            if (lastBlockedState == null || KidShieldVpnService.isBlockingActive || lastBlockedState == true) {
+                KidShieldVpnService.stopBlock(this)
+            }
+            lastBlockedState = false
+            return
+        }
+
         val shouldBlock = state.isNetworkBlocked
-        if (lastBlockedState != shouldBlock || shouldBlock) {
-            if (shouldBlock && state.isVpnPermissionGranted) {
+        if (shouldBlock) {
+            if (state.isVpnPermissionGranted && !KidShieldVpnService.isBlockingActive) {
                 KidShieldVpnService.startBlock(this)
-            } else if (!shouldBlock && lastBlockedState == true) {
+            }
+        } else {
+            if (lastBlockedState != false || KidShieldVpnService.isBlockingActive) {
                 KidShieldVpnService.stopBlock(this)
             }
         }
         lastBlockedState = shouldBlock
+    }
+
+    private fun syncOverlayOnMainThread(state: GuardState) {
+        val lockoutActive = state.isTvDevice &&
+            state.deviceRole == DeviceRole.TV_GUARD &&
+            (state.isTvStandbyBlackout || (state.isNetworkBlocked && (state.isKidsLockedOut || state.isTimerPaused)))
+        val shouldShow = lockoutActive && !MainActivity.isForeground
+        mainHandler.post {
+            lockOverlayController?.syncOverlay(state, shouldShow)
+        }
+        if (lockoutActive && !MainActivity.isForeground && !state.isParentUnlockedInApp) {
+            TvPowerController.muteForLockout(this)
+            val now = System.currentTimeMillis()
+            if (now - lastLockoutForegroundPushMs >= 3_000L && TvLockOverlayController.canDrawOverlays(this)) {
+                lastLockoutForegroundPushMs = now
+                bringLockoutToFront(this)
+            }
+        }
     }
 
     private fun updateNotification(state: GuardState) {
@@ -108,6 +166,9 @@ class WatchGuardForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val (title, body) = when {
+            state.deviceRole == DeviceRole.PARENT_REMOTE -> {
+                "Điều khiển Xiaomi TV (Phụ huynh)" to "Điện thoại luôn giữ mạng bình thường để điều khiển TV"
+            }
             state.activeMode == WatchMode.FAMILY -> {
                 getString(R.string.mode_family) to getString(R.string.family_rule_summary)
             }
@@ -115,15 +176,18 @@ class WatchGuardForegroundService : Service() {
                 getString(R.string.lock_curfew_title) to getString(R.string.network_status_blocked)
             }
             state.isKidsLockedOut -> {
-                getString(R.string.lock_1h_title) to getString(R.string.network_status_blocked)
+                val breakStr = if (state.breakRemainingSeconds > 0) {
+                    "Tự mở mạng lại sau ${formatMinutesSeconds(state.breakRemainingSeconds)}"
+                } else {
+                    getString(R.string.network_status_blocked)
+                }
+                getString(R.string.lock_1h_title) to breakStr
             }
             state.isTimerPaused -> {
                 getString(R.string.mode_kids) to getString(R.string.network_status_blocked)
             }
             else -> {
-                val mins = state.effectiveRemainingSeconds / 60
-                val secs = state.effectiveRemainingSeconds % 60
-                val formatted = "%02d:%02d".format(mins, secs)
+                val formatted = formatMinutesSeconds(state.effectiveRemainingSeconds)
                 "${getString(R.string.mode_kids)} • Còn $formatted" to getString(R.string.kids_rule_summary)
             }
         }
@@ -159,6 +223,7 @@ class WatchGuardForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        mainHandler.post { lockOverlayController?.hide() }
         tvRemoteServer?.stop()
         reportWarmJob?.cancel()
         tickerJob?.cancel()
@@ -169,10 +234,48 @@ class WatchGuardForegroundService : Service() {
     companion object {
         private const val CHANNEL_ID = "kidshield_guard_channel"
         private const val NOTIF_ID = 4201
+        private const val ACTION_SYNC_OVERLAY_ONLY = "com.example.action.SYNC_OVERLAY_ONLY"
 
         fun ensureRunning(context: Context) {
+            val prefs = GuardPreferences(context)
+            if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) {
+                KidShieldVpnService.stopBlock(context)
+                stop(context)
+                return
+            }
             val intent = Intent(context, WatchGuardForegroundService::class.java)
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun syncOverlayImmediately(context: Context) {
+            val prefs = GuardPreferences(context)
+            if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) {
+                KidShieldVpnService.stopBlock(context)
+                stop(context)
+                return
+            }
+            val intent = Intent(context, WatchGuardForegroundService::class.java).apply {
+                action = ACTION_SYNC_OVERLAY_ONLY
+            }
+            runCatching { ContextCompat.startForegroundService(context, intent) }
+        }
+
+        fun bringLockoutToFront(context: Context) {
+            val prefs = GuardPreferences(context)
+            if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) return
+            if (MainActivity.isForeground) return
+            val intent = Intent(context, MainActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+            }
+            runCatching { context.startActivity(intent) }
+        }
+
+        fun stop(context: Context) {
+            runCatching { context.stopService(Intent(context, WatchGuardForegroundService::class.java)) }
         }
     }
 }

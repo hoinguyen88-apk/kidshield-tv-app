@@ -5,6 +5,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.KidShieldApp
 import com.example.R
+import com.example.data.model.DeviceRole
 import com.example.data.model.GuardState
 import com.example.data.model.PinVerifyResult
 import com.example.data.model.WeeklyReportUiState
@@ -68,6 +69,7 @@ data class PhoneRemoteUiState(
     val pairingCodeInput: String = "",
     val connectedHost: String? = null,
     val connectedPort: Int = 8745,
+    val connectedPairToken: String = "",
     val remoteStatus: RemoteTvStatus? = null,
     val remoteWeeklyReport: WeeklyReportUiState? = null,
     val isConnecting: Boolean = false,
@@ -103,7 +105,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             manualHost = repository.guardState.value.lastRemoteTvHost.ifBlank {
                 remoteClient.getLocalSubnetPrefix()
             },
-            manualPort = repository.guardState.value.lastRemoteTvPort.toString()
+            manualPort = repository.guardState.value.lastRemoteTvPort.toString(),
+            connectedPairToken = repository.guardState.value.lastRemotePairToken
         )
     )
     val phoneRemoteState: StateFlow<PhoneRemoteUiState> = _phoneRemoteState.asStateFlow()
@@ -132,6 +135,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repository.refreshDeviceAdminState()
     }
 
+    fun refreshOverlayPermission() {
+        repository.refreshOverlayPermissionState()
+    }
+
     fun triggerImmediateTick() {
         viewModelScope.launch {
             repository.onTick()
@@ -150,7 +157,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _phoneRemoteState.update { it.copy(isScanning = true) }
 
-        // Silent auto-reconnect to last saved TV
         if (!autoConnectSuppressed &&
             savedHost.isNotBlank() &&
             _phoneRemoteState.value.connectedHost == null &&
@@ -213,12 +219,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _phoneRemoteState.update { it.copy(isConnecting = true, connectionError = null) }
             val result = remoteClient.connectWithPairingCode(cleanCode)
             result.onSuccess { status ->
-                repository.saveLastRemoteTv(status.host, status.port)
+                repository.saveLastRemoteTv(status.host, status.port, status.pairToken)
                 _phoneRemoteState.update {
                     it.copy(
                         isConnecting = false,
                         connectedHost = status.host,
                         connectedPort = status.port,
+                        connectedPairToken = status.pairToken,
                         manualHost = status.host,
                         manualPort = status.port.toString(),
                         pairingCodeInput = cleanCode,
@@ -270,12 +277,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             finalResult.onSuccess { status ->
-                repository.saveLastRemoteTv(status.host, status.port)
+                repository.saveLastRemoteTv(status.host, status.port, status.pairToken)
                 _phoneRemoteState.update {
                     it.copy(
                         isConnecting = false,
                         connectedHost = status.host,
                         connectedPort = status.port,
+                        connectedPairToken = status.pairToken,
                         manualHost = status.host,
                         manualPort = status.port.toString(),
                         pairingCodeInput = payload.code,
@@ -317,15 +325,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _phoneRemoteState.update { it.copy(isConnecting = true, connectionError = null) }
             val result = remoteClient.fetchStatus(cleanHost, port)
             result.onSuccess { status ->
-                repository.saveLastRemoteTv(cleanHost, port)
+                val savedHost = repository.guardState.value.lastRemoteTvHost
+                val keptToken = if (savedHost == cleanHost) {
+                    repository.guardState.value.lastRemotePairToken
+                } else {
+                    ""
+                }
+                repository.saveLastRemoteTv(cleanHost, port, keptToken)
                 _phoneRemoteState.update {
                     it.copy(
                         isConnecting = false,
                         connectedHost = cleanHost,
                         connectedPort = port,
+                        connectedPairToken = keptToken,
                         manualHost = cleanHost,
                         manualPort = port.toString(),
-                        remoteStatus = status,
+                        remoteStatus = status.copy(pairToken = keptToken),
                         connectionError = null
                     )
                 }
@@ -365,7 +380,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             while (isActive) {
                 delay(2000L)
                 remoteClient.fetchStatus(host, port).onSuccess { status ->
-                    _phoneRemoteState.update { it.copy(remoteStatus = status, connectionError = null) }
+                    _phoneRemoteState.update { current ->
+                        current.copy(
+                            remoteStatus = status.copy(pairToken = current.connectedPairToken),
+                            connectionError = null
+                        )
+                    }
                 }.onFailure {
                     _phoneRemoteState.update {
                         it.copy(connectionError = "Mất tín hiệu tạm thời từ TV ($host:$port)")
@@ -384,6 +404,75 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             PinAction.REMOTE_FETCH_REPORT,
             PinAction.REMOTE_WAKE_TV
         )
+        if (isRemoteAction) {
+            val remote = _phoneRemoteState.value
+            if (remote.connectedHost == null) {
+                val msg = "Chưa kết nối tới Xiaomi TV — hãy quét mã QR hoặc nhập mã 6 số để ghép nối trước."
+                _phoneRemoteState.update { it.copy(connectionError = msg) }
+                _statusBannerMessage.value = msg
+                return
+            }
+            val requiresPin = remote.remoteStatus?.requirePinForPairedPhone ?: false
+            if (!requiresPin && remote.connectedPairToken.isNotBlank()) {
+                viewModelScope.launch {
+                    executeRemoteWithTokenOrFallbackToPin(action)
+                }
+                return
+            }
+        }
+        openPinDialog(action = action, isRemoteAction = isRemoteAction)
+    }
+
+    private suspend fun executeRemoteWithTokenOrFallbackToPin(action: PinAction) {
+        val remote = _phoneRemoteState.value
+        val host = remote.connectedHost ?: run {
+            _statusBannerMessage.value = "Chưa kết nối tới TV"
+            return
+        }
+        val port = remote.connectedPort
+        val token = remote.connectedPairToken
+
+        if (action == PinAction.REMOTE_FETCH_REPORT) {
+            _phoneRemoteState.update { it.copy(isConnecting = true) }
+            val result = remoteClient.fetchWeeklyReport(host, port, pin = "", pairToken = token)
+            _phoneRemoteState.update { it.copy(isConnecting = false) }
+            result.onSuccess { report ->
+                _phoneRemoteState.update { it.copy(remoteWeeklyReport = report, connectionError = null) }
+                _statusBannerMessage.value = "Đã tải báo cáo tuần từ TV"
+            }.onFailure {
+                openPinDialog(action = action, isRemoteAction = true)
+            }
+            return
+        }
+
+        val cmdAction = mapPinActionToRemoteCommand(action) ?: return
+        _phoneRemoteState.update { it.copy(isConnecting = true, connectionError = null) }
+        when (val result = remoteClient.sendCommand(host, port, pin = "", action = cmdAction, pairToken = token)) {
+            is RemoteCommandResult.Success -> {
+                _phoneRemoteState.update { current ->
+                    current.copy(
+                        isConnecting = false,
+                        remoteStatus = result.updatedStatus ?: current.remoteStatus,
+                        connectionError = null
+                    )
+                }
+                _statusBannerMessage.value = result.message
+            }
+            is RemoteCommandResult.Failure -> {
+                _phoneRemoteState.update { it.copy(isConnecting = false) }
+                // If token was invalidated/reset on TV or TV requires PIN, prompt PIN dialog cleanly
+                if (result.message.contains("PIN", ignoreCase = true) ||
+                    result.message.contains("401", ignoreCase = true)
+                ) {
+                    openPinDialog(action = action, isRemoteAction = true)
+                } else {
+                    _phoneRemoteState.update { it.copy(connectionError = result.message) }
+                }
+            }
+        }
+    }
+
+    private fun openPinDialog(action: PinAction, isRemoteAction: Boolean) {
         val currentGuard = guardState.value
         val actualAction = if (!isRemoteAction && !currentGuard.isPinConfigured) {
             PinAction.SETUP_INITIAL
@@ -434,6 +523,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 enteredInput = nextInput,
                 maskedDigestPreview = digest,
+                shuffledDigits = if (nextInput.length < PinCryptoHelper.PIN_LENGTH) {
+                    nextKeypadDigits()
+                } else {
+                    it.shuffledDigits
+                },
                 errorMessage = null
             )
         }
@@ -590,7 +684,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val port = remote.connectedPort
 
         if (action == PinAction.REMOTE_FETCH_REPORT) {
-            val reportResult = remoteClient.fetchWeeklyReport(host, port, pin)
+            val reportResult = remoteClient.fetchWeeklyReport(host, port, pin, remote.connectedPairToken)
             reportResult.onSuccess { report ->
                 _phoneRemoteState.update { it.copy(remoteWeeklyReport = report) }
                 _pinModalState.value = PinModalState(isVisible = false)
@@ -610,16 +704,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val cmdAction = when (action) {
-            PinAction.REMOTE_SWITCH_FAMILY -> RemoteCommandAction.SWITCH_FAMILY
-            PinAction.REMOTE_SWITCH_KIDS -> RemoteCommandAction.SWITCH_KIDS
-            PinAction.REMOTE_GRANT_1H -> RemoteCommandAction.GRANT_1H
-            PinAction.REMOTE_TOGGLE_PAUSE -> RemoteCommandAction.TOGGLE_PAUSE
-            PinAction.REMOTE_WAKE_TV -> RemoteCommandAction.WAKE_TV
-            else -> return
-        }
+        val cmdAction = mapPinActionToRemoteCommand(action) ?: return
 
-        when (val result = remoteClient.sendCommand(host, port, pin, cmdAction)) {
+        when (val result = remoteClient.sendCommand(host, port, pin, cmdAction, remote.connectedPairToken)) {
             is RemoteCommandResult.Success -> {
                 _pinModalState.value = PinModalState(isVisible = false)
                 result.updatedStatus?.let { updated ->
@@ -642,16 +729,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun mapPinActionToRemoteCommand(action: PinAction): RemoteCommandAction? {
+        return when (action) {
+            PinAction.REMOTE_SWITCH_FAMILY -> RemoteCommandAction.SWITCH_FAMILY
+            PinAction.REMOTE_SWITCH_KIDS -> RemoteCommandAction.SWITCH_KIDS
+            PinAction.REMOTE_GRANT_1H -> RemoteCommandAction.GRANT_1H
+            PinAction.REMOTE_TOGGLE_PAUSE -> RemoteCommandAction.TOGGLE_PAUSE
+            PinAction.REMOTE_WAKE_TV -> RemoteCommandAction.WAKE_TV
+            else -> null
+        }
+    }
+
     fun powerOffRemoteTvDirectly() {
         val remote = _phoneRemoteState.value
         val host = remote.connectedHost ?: run {
-            _statusBannerMessage.value = "Chưa kết nối tới TV"
+            val msg = "Chưa kết nối tới Xiaomi TV — hãy quét mã QR hoặc nhập mã 6 số để ghép nối trước."
+            _phoneRemoteState.update { it.copy(connectionError = msg) }
+            _statusBannerMessage.value = msg
             return
         }
         val port = remote.connectedPort
         viewModelScope.launch {
             _phoneRemoteState.update { it.copy(isConnecting = true, connectionError = null) }
-            when (val result = remoteClient.sendCommand(host, port, "", RemoteCommandAction.POWER_OFF_TV)) {
+            when (
+                val result = remoteClient.sendCommand(
+                    host = host,
+                    port = port,
+                    pin = "",
+                    action = RemoteCommandAction.POWER_OFF_TV,
+                    pairToken = remote.connectedPairToken
+                )
+            ) {
                 is RemoteCommandResult.Success -> {
                     _phoneRemoteState.update {
                         it.copy(
@@ -679,7 +787,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             PinAction.VERIFY_GRANT_HOUR -> {
                 repository.grantNewKidsOneHourSession()
-                _statusBannerMessage.value = "Đã cấp phiên 1 giờ mới cho Chế độ Trẻ em"
+                _statusBannerMessage.value = "Đã cấp phiên ${guardState.value.watchLimitMinutes} phút mới cho Chế độ Trẻ em"
             }
             PinAction.VERIFY_WAKE_LOCAL_TV -> {
                 repository.wakeTvFromStandby()
@@ -699,8 +807,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun switchToKidsMode() {
         viewModelScope.launch {
-            repository.switchToKidsMode()
-            _statusBannerMessage.value = "Đã chuyển về Chế độ Trẻ em (Giới hạn 1h & khóa sau 21:00)"
+            repository.switchToKidsMode(resetIfLocked = false)
+            _statusBannerMessage.value = "Đã chuyển về Chế độ Trẻ em (Giới hạn ${guardState.value.watchLimitMinutes}p & khóa sau 21:00)"
+        }
+    }
+
+    fun setDeviceRole(role: DeviceRole) {
+        viewModelScope.launch {
+            repository.setDeviceRole(role)
+            _statusBannerMessage.value = if (role == DeviceRole.PARENT_REMOTE) {
+                "Đã đặt máy này làm Điện thoại Điều khiển TV (không ngắt mạng)"
+            } else {
+                "Đã đặt máy này làm Thiết bị Trẻ em được bảo vệ"
+            }
+        }
+    }
+
+    fun setWatchAndBreakMinutes(watchMinutes: Int, breakMinutes: Int) {
+        viewModelScope.launch {
+            repository.setWatchAndBreakMinutes(watchMinutes, breakMinutes)
+            _statusBannerMessage.value = "Đã lưu chu kỳ: xem ${watchMinutes}p • nghỉ ${breakMinutes}p"
         }
     }
 
@@ -719,6 +845,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setLockToKidsOnBoot(enabled: Boolean) {
         viewModelScope.launch {
             repository.setLockToKidsOnBoot(enabled)
+        }
+    }
+
+    fun setAutoSleepOnLockout(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setAutoSleepOnLockout(enabled)
+        }
+    }
+
+    fun setRequirePinForPairedPhone(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setRequirePinForPairedPhone(enabled)
         }
     }
 

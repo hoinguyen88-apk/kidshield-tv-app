@@ -7,6 +7,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -29,6 +31,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -39,13 +42,17 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -79,6 +86,7 @@ fun EncryptedPinDialog(
 
     val semantic = LocalKidShieldColors.current
     val firstKeyFocusRequester = remember { FocusRequester() }
+    var stealthMode by remember(state.isVisible) { mutableStateOf(false) }
     val titleRes = when (state.step) {
         PinStep.SETUP_NEW -> R.string.pin_setup_title
         PinStep.CONFIRM_NEW -> R.string.pin_confirm_title
@@ -167,18 +175,52 @@ fun EncryptedPinDialog(
                         )
                     }
 
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .tvFocusHighlight(shape = CircleShape)
-                            .testTag("pin_close_button")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = stringResource(R.string.pin_cancel),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = if (stealthMode) semantic.kidsSafeContainer else MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
+                                .clip(RoundedCornerShape(24.dp))
+                                .clickable { stealthMode = !stealthMode }
+                                .testTag("pin_stealth_toggle")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.VisibilityOff,
+                                    contentDescription = "Chế độ kín đáo giảm lộ phím",
+                                    tint = if (stealthMode) semantic.kidsSafe else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = if (stealthMode) "Kín đáo: Bật" else "Kín đáo",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = if (stealthMode) semantic.kidsSafe else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .tvFocusHighlight(shape = CircleShape)
+                                .testTag("pin_close_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = stringResource(R.string.pin_cancel),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
 
@@ -285,7 +327,7 @@ fun EncryptedPinDialog(
                             modifier = Modifier.size(14.dp)
                         )
                         Text(
-                            text = stringResource(R.string.pin_shuffled_badge),
+                            text = "Tự xáo trộn vị trí số sau mỗi lần bấm",
                             style = MaterialTheme.typography.labelSmall,
                             color = semantic.kidsSafe
                         )
@@ -342,6 +384,7 @@ fun EncryptedPinDialog(
                                 PinDigitButton(
                                     digit = digit,
                                     enabled = keypadEnabled,
+                                    stealthMode = stealthMode,
                                     onClick = { onDigitPress(digit) },
                                     modifier = mod
                                 )
@@ -368,6 +411,7 @@ fun EncryptedPinDialog(
                         PinDigitButton(
                             digit = digits[9],
                             enabled = keypadEnabled,
+                            stealthMode = stealthMode,
                             onClick = { onDigitPress(digits[9]) }
                         )
 
@@ -411,23 +455,53 @@ fun EncryptedPinDialog(
 private fun PinDigitButton(
     digit: Int,
     enabled: Boolean,
+    stealthMode: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val shape = RoundedCornerShape(16.dp)
+    var isFocused by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
     val bgColor = if (enabled) {
         MaterialTheme.colorScheme.surfaceVariant
     } else {
         MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
     }
+    val focusModifier = if (stealthMode) {
+        Modifier
+            .onFocusChanged { isFocused = it.isFocused }
+            .border(
+                width = if (isFocused) 1.5.dp else 1.dp,
+                color = if (isFocused) {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
+                } else {
+                    MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                },
+                shape = shape
+            )
+    } else {
+        Modifier
+            .tvFocusHighlight(shape = shape)
+            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f), shape)
+    }
     Box(
         modifier = modifier
             .size(width = 80.dp, height = 56.dp)
-            .tvFocusHighlight(shape = shape)
             .clip(shape)
             .background(bgColor)
-            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f), shape)
-            .clickable(enabled = enabled, onClick = onClick)
+            .then(focusModifier)
+            .let { mod ->
+                if (stealthMode) {
+                    mod.clickable(
+                        enabled = enabled,
+                        interactionSource = interactionSource,
+                        indication = null,
+                        onClick = onClick
+                    )
+                } else {
+                    mod.clickable(enabled = enabled, onClick = onClick)
+                }
+            }
             .testTag("pin_key_$digit"),
         contentAlignment = Alignment.Center
     ) {

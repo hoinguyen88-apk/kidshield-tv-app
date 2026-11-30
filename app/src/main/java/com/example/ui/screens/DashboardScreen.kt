@@ -29,18 +29,15 @@ import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChildCare
 import androidx.compose.material.icons.filled.FamilyRestroom
-import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.HourglassBottom
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NightlightRound
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
-import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Tv
-import androidx.compose.material.icons.filled.VpnLock
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Button
@@ -69,6 +66,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.model.DeviceRole
 import com.example.data.model.GuardState
 import com.example.data.model.LockReason
 import com.example.data.model.WatchMode
@@ -83,6 +81,7 @@ import com.example.ui.theme.LocalKidShieldColors
 fun DashboardScreen(
     guardState: GuardState,
     onRequestVpnPermission: () -> Unit,
+    onRequestOverlayPermission: () -> Unit,
     onRequestSetupPin: () -> Unit,
     onRequestFamilyMode: () -> Unit,
     onSwitchToKidsMode: () -> Unit,
@@ -115,7 +114,7 @@ fun DashboardScreen(
                 ) {
                     HeroModeBannerCard(guardState = guardState)
                     ModeSelectorSwitchBar(
-                        activeMode = guardState.activeMode,
+                        guardState = guardState,
                         onSelectKids = onSwitchToKidsMode,
                         onSelectFamily = onRequestFamilyMode
                     )
@@ -129,6 +128,7 @@ fun DashboardScreen(
                         guardState = guardState,
                         onRequestSetupPin = onRequestSetupPin,
                         onRequestVpnPermission = onRequestVpnPermission,
+                        onRequestOverlayPermission = onRequestOverlayPermission,
                         onRequestDeviceAdmin = onRequestDeviceAdmin,
                         onOpenPhoneRemote = onOpenPhoneRemote
                     )
@@ -155,7 +155,7 @@ fun DashboardScreen(
             ) {
                 HeroModeBannerCard(guardState = guardState)
                 ModeSelectorSwitchBar(
-                    activeMode = guardState.activeMode,
+                    guardState = guardState,
                     onSelectKids = onSwitchToKidsMode,
                     onSelectFamily = onRequestFamilyMode
                 )
@@ -163,6 +163,7 @@ fun DashboardScreen(
                     guardState = guardState,
                     onRequestSetupPin = onRequestSetupPin,
                     onRequestVpnPermission = onRequestVpnPermission,
+                    onRequestOverlayPermission = onRequestOverlayPermission,
                     onRequestDeviceAdmin = onRequestDeviceAdmin,
                     onOpenPhoneRemote = onOpenPhoneRemote
                 )
@@ -196,11 +197,12 @@ fun DashboardScreen(
 
 @Composable
 private fun ModeSelectorSwitchBar(
-    activeMode: WatchMode,
+    guardState: GuardState,
     onSelectKids: () -> Unit,
     onSelectFamily: () -> Unit
 ) {
     val semantic = LocalKidShieldColors.current
+    val activeMode = guardState.activeMode
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
@@ -215,7 +217,7 @@ private fun ModeSelectorSwitchBar(
         ) {
             ModeChoiceChip(
                 title = "Chế độ Trẻ em",
-                subtitle = "1h • Khóa 21:00",
+                subtitle = "${guardState.watchLimitMinutes}p • Nghỉ ${guardState.breakDurationMinutes}p",
                 icon = Icons.Default.ChildCare,
                 selected = activeMode == WatchMode.KIDS,
                 accentColor = semantic.kidsSafe,
@@ -442,9 +444,11 @@ private fun HeroModeBannerCard(guardState: GuardState) {
                         color = Color.White
                     )
                     Text(
-                        text = stringResource(
-                            if (isFamily) R.string.family_rule_summary else R.string.kids_rule_summary
-                        ),
+                        text = if (isFamily) {
+                            stringResource(R.string.family_rule_summary)
+                        } else {
+                            "Xem ${guardState.watchLimitMinutes}p • Nghỉ ${guardState.breakDurationMinutes}p tự mở lại • Khóa sau 21:00"
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = Color(0xFFCBD5E1)
                     )
@@ -489,13 +493,13 @@ private fun SetupAndVpnAlerts(
     guardState: GuardState,
     onRequestSetupPin: () -> Unit,
     onRequestVpnPermission: () -> Unit,
+    onRequestOverlayPermission: () -> Unit,
     onRequestDeviceAdmin: () -> Unit,
     onOpenPhoneRemote: () -> Unit
 ) {
     val semantic = LocalKidShieldColors.current
 
-    // On a Parent Phone/Tablet (not Android TV), provide an unmistakable 1-tap shortcut to TV Remote Control
-    AnimatedVisibility(visible = !guardState.isTvDevice) {
+    AnimatedVisibility(visible = !guardState.isTvDevice && guardState.deviceRole == DeviceRole.TV_GUARD) {
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
@@ -527,12 +531,12 @@ private fun SetupAndVpnAlerts(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Bạn đang dùng trên Điện thoại?",
+                        text = "Bạn muốn điều khiển TV từ Điện thoại?",
                         style = MaterialTheme.typography.labelLarge,
                         color = Color.White
                     )
                     Text(
-                        text = "Chạm để quét QR hoặc nhập mã 6 số kết nối & tắt Xiaomi TV ngay (không cần cài đặt trên ĐT).",
+                        text = "Chạm để mở màn hình Điều khiển TV (hoặc đổi vai trò máy trong Cài đặt).",
                         style = MaterialTheme.typography.bodyMedium,
                         color = Color(0xFFCBD5E1)
                     )
@@ -546,13 +550,14 @@ private fun SetupAndVpnAlerts(
         }
     }
 
-    val totalSteps = 3
+    val totalSteps = 4
     val doneSteps = listOf(
         guardState.isPinConfigured,
         guardState.isVpnPermissionGranted,
+        guardState.isOverlayPermissionGranted,
         guardState.isDeviceAdminActive
     ).count { it }
-    val needsSetup = doneSteps < totalSteps
+    val needsSetup = guardState.deviceRole == DeviceRole.TV_GUARD && doneSteps < totalSteps
 
     AnimatedVisibility(visible = needsSetup) {
         Surface(
@@ -571,7 +576,7 @@ private fun SetupAndVpnAlerts(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = if (guardState.isTvDevice) "Thiết lập nhanh trên TV" else "Thiết lập nhanh bảo vệ thiết bị",
+                        text = "Thiết lập nhanh trên TV",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -591,7 +596,7 @@ private fun SetupAndVpnAlerts(
                 SetupStepRow(
                     stepNumber = 1,
                     title = "Tạo mã PIN 8 số Phụ huynh",
-                    subtitle = "Bảo vệ Chế độ Gia đình & Báo cáo",
+                    subtitle = "Bảo vệ Chế độ Gia đình & Báo cáo trên TV",
                     isDone = guardState.isPinConfigured,
                     actionLabel = "Tạo PIN",
                     onClick = onRequestSetupPin,
@@ -601,7 +606,7 @@ private fun SetupAndVpnAlerts(
                 SetupStepRow(
                     stepNumber = 2,
                     title = "Bật Lá chắn Ngắt mạng (VPN)",
-                    subtitle = "Tự ngắt mạng khi hết 1h hoặc sau 21:00",
+                    subtitle = "Tự ngắt mạng khi hết giờ & tự mở lại sau khi nghỉ",
                     isDone = guardState.isVpnPermissionGranted,
                     actionLabel = "Bật ngay",
                     onClick = onRequestVpnPermission,
@@ -610,8 +615,18 @@ private fun SetupAndVpnAlerts(
 
                 SetupStepRow(
                     stepNumber = 3,
+                    title = "Bật Khóa đè lên Game Offline",
+                    subtitle = "Hiển thị màn hình khóa đè lên game/app khác khi hết giờ",
+                    isDone = guardState.isOverlayPermissionGranted,
+                    actionLabel = "Cấp quyền",
+                    onClick = onRequestOverlayPermission,
+                    testTag = "enable_overlay_button"
+                )
+
+                SetupStepRow(
+                    stepNumber = 4,
                     title = "Bật quyền Tắt màn hình TV",
-                    subtitle = "Cho phép điện thoại tắt TV thành chế độ ngủ",
+                    subtitle = "Cho phép điện thoại tắt TV sang chế độ ngủ",
                     isDone = guardState.isDeviceAdminActive,
                     actionLabel = "Kích hoạt",
                     onClick = onRequestDeviceAdmin,
@@ -691,12 +706,17 @@ private fun TimerRingCard(guardState: GuardState) {
                 .padding(vertical = 22.dp, horizontal = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            val headerTitle = when {
+                guardState.activeMode == WatchMode.FAMILY -> stringResource(R.string.family_unlimited_title)
+                guardState.isKidsLockedOut &&
+                    guardState.lockReason == LockReason.ONE_HOUR_LIMIT &&
+                    guardState.breakRemainingSeconds > 0 ->
+                    "Thời gian nghỉ chờ tự mở lại mạng"
+                else -> stringResource(R.string.kids_timer_title)
+            }
+
             Text(
-                text = if (guardState.activeMode == WatchMode.FAMILY) {
-                    stringResource(R.string.family_unlimited_title)
-                } else {
-                    stringResource(R.string.kids_timer_title)
-                },
+                text = headerTitle,
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -731,12 +751,17 @@ private fun LockoutWarningCard(guardState: GuardState) {
 
     AnimatedVisibility(visible = isLocked) {
         val isCurfew = guardState.lockReason == LockReason.BEDTIME_CURFEW
+        val isBreakCooldown = !isCurfew && guardState.breakRemainingSeconds > 0
+        val cardBg = if (isBreakCooldown) semantic.warningContainer else semantic.lockedContainer
+        val accent = if (isBreakCooldown) semantic.warning else semantic.locked
+        val textColor = if (isBreakCooldown) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onErrorContainer
+
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .border(1.dp, semantic.locked.copy(alpha = 0.5f), MaterialTheme.shapes.medium),
+                .border(1.dp, accent.copy(alpha = 0.5f), MaterialTheme.shapes.medium),
             shape = MaterialTheme.shapes.medium,
-            color = semantic.lockedContainer
+            color = cardBg
         ) {
             Column(
                 modifier = Modifier.padding(16.dp),
@@ -747,25 +772,33 @@ private fun LockoutWarningCard(guardState: GuardState) {
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Icon(
-                        imageVector = if (isCurfew) Icons.Default.NightlightRound else Icons.Default.Lock,
+                        imageVector = when {
+                            isCurfew -> Icons.Default.NightlightRound
+                            isBreakCooldown -> Icons.Default.HourglassBottom
+                            else -> Icons.Default.Lock
+                        },
                         contentDescription = "Trạng thái khóa TV",
-                        tint = semantic.locked,
+                        tint = accent,
                         modifier = Modifier.size(26.dp)
                     )
                     Text(
-                        text = stringResource(
-                            if (isCurfew) R.string.lock_curfew_title else R.string.lock_1h_title
-                        ),
+                        text = when {
+                            isCurfew -> stringResource(R.string.lock_curfew_title)
+                            isBreakCooldown -> "Đã hết ${guardState.watchLimitMinutes} phút xem — Đang nghỉ chờ"
+                            else -> stringResource(R.string.lock_1h_title)
+                        },
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = MaterialTheme.colorScheme.onErrorContainer
+                        color = textColor
                     )
                 }
                 Text(
-                    text = stringResource(
-                        if (isCurfew) R.string.lock_curfew_subtitle else R.string.lock_1h_subtitle
-                    ),
+                    text = when {
+                        isCurfew -> stringResource(R.string.lock_curfew_subtitle)
+                        isBreakCooldown -> "Mạng TV đã ngắt & khóa game offline. TV sẽ tự mở mạng lại cho phiên ${guardState.watchLimitMinutes}p mới sau ${formatMinutesSeconds(guardState.breakRemainingSeconds)}."
+                        else -> stringResource(R.string.lock_1h_subtitle)
+                    },
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.9f)
+                    color = textColor.copy(alpha = 0.9f)
                 )
                 Surface(
                     shape = RoundedCornerShape(50),
@@ -779,13 +812,17 @@ private fun LockoutWarningCard(guardState: GuardState) {
                         Icon(
                             imageVector = Icons.Default.AdminPanelSettings,
                             contentDescription = null,
-                            tint = semantic.locked,
+                            tint = accent,
                             modifier = Modifier.size(14.dp)
                         )
                         Text(
-                            text = stringResource(R.string.anti_reboot_badge),
+                            text = if (guardState.isOverlayPermissionGranted) {
+                                "Đã bật khóa đè Game Offline & chống tắt mở lại"
+                            } else {
+                                stringResource(R.string.anti_reboot_badge)
+                            },
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer
+                            color = textColor
                         )
                     }
                 }
@@ -908,7 +945,7 @@ private fun ActionControlsCard(
                 ) {
                     Icon(Icons.Default.AddAlarm, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(stringResource(R.string.btn_grant_extra_hour))
+                    Text("Mở ngay phiên ${guardState.watchLimitMinutes}p mới (Phụ huynh)")
                 }
             } else {
                 OutlinedButton(

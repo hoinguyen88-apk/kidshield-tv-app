@@ -8,6 +8,8 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
+import com.example.data.local.GuardPreferences
+import com.example.data.model.DeviceRole
 
 object TvPowerController {
 
@@ -48,7 +50,32 @@ object TvPowerController {
         return false
     }
 
-    private fun stopActiveMediaAudio(context: Context) {
+    fun muteForLockout(context: Context, prefs: GuardPreferences = GuardPreferences(context)) {
+        if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) return
+        stopActiveMediaAudio(context)
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        if (!prefs.isAudioMutedByLockout) {
+            runCatching {
+                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
+                prefs.isAudioMutedByLockout = true
+            }
+        }
+    }
+
+    fun restoreAudioAfterLockout(context: Context, prefs: GuardPreferences = GuardPreferences(context)) {
+        if (!prefs.isAudioMutedByLockout) return
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (audioManager != null && prefs.isTvDevice && prefs.deviceRole == DeviceRole.TV_GUARD) {
+            runCatching {
+                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+            }
+        }
+        prefs.isAudioMutedByLockout = false
+    }
+
+    fun stopActiveMediaAudio(context: Context) {
+        val prefs = GuardPreferences(context)
+        if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) return
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

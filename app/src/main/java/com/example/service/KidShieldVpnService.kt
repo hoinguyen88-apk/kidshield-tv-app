@@ -13,6 +13,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.data.local.GuardPreferences
+import com.example.data.model.DeviceRole
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import kotlinx.coroutines.CoroutineScope
@@ -30,6 +32,12 @@ class KidShieldVpnService : VpnService() {
     private var drainJob: Job? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val prefs = GuardPreferences(this)
+        if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) {
+            stopVpnBlocking()
+            return START_NOT_STICKY
+        }
+
         when (intent?.action) {
             ACTION_STOP_BLOCK -> {
                 stopVpnBlocking()
@@ -37,18 +45,40 @@ class KidShieldVpnService : VpnService() {
             }
             ACTION_START_BLOCK, null -> {
                 startForeground(VPN_NOTIF_ID, buildBlockedNotification())
-                if (prepare(this) == null) {
+                val shouldBlockNow = shouldBlockNetworkNow(prefs)
+                if (shouldBlockNow && prepare(this) == null) {
                     startVpnBlocking()
                 } else {
-                    stopSelf()
+                    stopVpnBlocking()
                 }
-                return START_STICKY
+                return START_NOT_STICKY
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    private fun shouldBlockNetworkNow(prefs: GuardPreferences): Boolean {
+        if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) return false
+        val app = application as? com.example.KidShieldApp
+        if (app != null) {
+            return app.repository.guardState.value.isNetworkBlocked
+        }
+        val cal = java.util.Calendar.getInstance()
+        val hour = cal.get(java.util.Calendar.HOUR_OF_DAY)
+        val isCurfew = hour >= GuardPreferences.CURFEW_START_HOUR || hour < GuardPreferences.CURFEW_END_HOUR
+        val breakActive = prefs.isKidsLockedOut &&
+            prefs.lockReason == com.example.data.model.LockReason.ONE_HOUR_LIMIT &&
+            (prefs.breakUnlockAtMillis <= 0L || System.currentTimeMillis() < prefs.breakUnlockAtMillis)
+        return prefs.activeMode == com.example.data.model.WatchMode.KIDS &&
+            (isCurfew || prefs.isTimerPaused || breakActive)
     }
 
     private fun startVpnBlocking() {
+        val prefs = GuardPreferences(this)
+        if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) {
+            stopVpnBlocking()
+            return
+        }
         if (vpnInterface != null) return
         try {
             val builder = Builder()
@@ -89,6 +119,7 @@ class KidShieldVpnService : VpnService() {
 
             val pfd = builder.establish() ?: return
             vpnInterface = pfd
+            isBlockingActive = true
             drainJob?.cancel()
             drainJob = scope.launch {
                 val input = FileInputStream(pfd.fileDescriptor)
@@ -104,11 +135,13 @@ class KidShieldVpnService : VpnService() {
                 }
             }
         } catch (_: Exception) {
+            isBlockingActive = false
             stopSelf()
         }
     }
 
     private fun stopVpnBlocking() {
+        isBlockingActive = false
         drainJob?.cancel()
         drainJob = null
         try {
@@ -131,12 +164,20 @@ class KidShieldVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        isBlockingActive = false
         drainJob?.cancel()
+        drainJob = null
         try {
             vpnInterface?.close()
         } catch (_: Exception) {
         }
         vpnInterface = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { stopForeground(true) }
+        }
         scope.cancel()
         super.onDestroy()
     }
@@ -181,6 +222,10 @@ class KidShieldVpnService : VpnService() {
         const val ACTION_STOP_BLOCK = "com.example.action.STOP_VPN_BLOCK"
         private const val CHANNEL_ID = "kidshield_vpn_channel"
         private const val VPN_NOTIF_ID = 4202
+
+        @Volatile
+        var isBlockingActive: Boolean = false
+            private set
 
         private val PUBLIC_IPV4_ROUTES = listOf(
             "1.0.0.0" to 8,
@@ -232,6 +277,11 @@ class KidShieldVpnService : VpnService() {
         )
 
         fun startBlock(context: Context) {
+            val prefs = GuardPreferences(context)
+            if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) {
+                stopBlock(context)
+                return
+            }
             if (prepare(context) != null) return
             val intent = Intent(context, KidShieldVpnService::class.java).apply {
                 action = ACTION_START_BLOCK
@@ -240,10 +290,8 @@ class KidShieldVpnService : VpnService() {
         }
 
         fun stopBlock(context: Context) {
-            val intent = Intent(context, KidShieldVpnService::class.java).apply {
-                action = ACTION_STOP_BLOCK
-            }
-            context.startService(intent)
+            val intent = Intent(context, KidShieldVpnService::class.java)
+            runCatching { context.stopService(intent) }
         }
     }
 }
