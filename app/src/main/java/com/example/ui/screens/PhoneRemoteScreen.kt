@@ -10,11 +10,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -139,63 +141,47 @@ fun PhoneRemoteScreen(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(46.dp)
-                    .clip(RoundedCornerShape(14.dp))
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
                     .background(semantic.familyContainer),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Default.PhoneAndroid,
                     contentDescription = "Điều khiển TV từ điện thoại",
-                    tint = semantic.family
+                    tint = semantic.family,
+                    modifier = Modifier.size(20.dp)
                 )
             }
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Điều khiển Xiaomi TV từ Điện thoại",
-                    style = MaterialTheme.typography.headlineMedium,
+                    text = "Điều khiển Xiaomi TV",
+                    style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 Text(
-                    text = "Tự động tìm và kết nối TV cùng Wi-Fi trong 1 chạm, kể cả khi TV đã ngắt mạng.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    text = if (guardState.deviceRole == DeviceRole.PARENT_REMOTE) {
+                        "Điện thoại Phụ huynh • Không bật VPN trên máy này"
+                    } else {
+                        "Kết nối TV cùng Wi-Fi, kể cả khi TV đã ngắt mạng"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (guardState.deviceRole == DeviceRole.PARENT_REMOTE) {
+                        semantic.kidsSafe
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
                 )
-            }
-        }
-
-        if (guardState.deviceRole == DeviceRole.PARENT_REMOTE) {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = semantic.kidsSafeContainer,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Wifi,
-                        contentDescription = null,
-                        tint = semantic.kidsSafe,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = "Chế độ Điện thoại Phụ huynh • Không bật VPN hay ngắt mạng máy này",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = semantic.kidsSafe
-                    )
-                }
             }
         }
 
@@ -213,8 +199,8 @@ fun PhoneRemoteScreen(
             tonalElevation = 4.dp
         ) {
             Column(
-                modifier = Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -233,7 +219,7 @@ fun PhoneRemoteScreen(
                         )
                         Column {
                             Text(
-                                text = if (isConnected) liveStatus!!.deviceName else "Bảng điều khiển Chế độ TV",
+                                text = if (isConnected) liveStatus!!.deviceName else "Chế độ TV: Gia đình & Trẻ em",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -241,9 +227,9 @@ fun PhoneRemoteScreen(
                                 text = if (isConnected) {
                                     "${liveStatus!!.host} • Giờ TV: ${liveStatus.currentClockFormatted}"
                                 } else {
-                                    "Chưa ghép nối TV • Quét QR hoặc nhập mã 6 số bên dưới để áp dụng"
+                                    "Ghép nối QR hoặc mã 6 số bên dưới để điều khiển"
                                 },
-                                style = MaterialTheme.typography.bodyMedium,
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -386,7 +372,7 @@ fun PhoneRemoteScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(14.dp),
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -395,12 +381,12 @@ fun PhoneRemoteScreen(
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 Text(
-                                    text = "Chế độ Gia đình (Cả nhà cùng xem)",
-                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    text = "Chế độ Gia đình • Không giới hạn (∞)",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                                     color = Color.White
                                 )
                                 Text(
-                                    text = "Không giới hạn thời gian xem & mở toàn bộ mạng trên TV. Chế độ Trẻ em: ${guardState.watchLimitMinutes}p/phiên, khóa 21:00.",
+                                    text = "Cả nhà cùng xem tự do • Trẻ em: ${guardState.watchLimitMinutes}p/phiên, khóa 21:00",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Color(0xFFE2E8F0)
                                 )
@@ -408,7 +394,7 @@ fun PhoneRemoteScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = "∞",
-                                style = MaterialTheme.typography.headlineMedium,
+                                style = MaterialTheme.typography.headlineSmall,
                                 color = semantic.family
                             )
                         }
@@ -419,108 +405,166 @@ fun PhoneRemoteScreen(
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Button(
                         onClick = onRemoteSwitchKids,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.primary,
                             contentColor = MaterialTheme.colorScheme.onPrimary
                         ),
                         modifier = Modifier
                             .weight(1f)
-                            .height(52.dp)
-                            .tvFocusHighlight(shape = RoundedCornerShape(26.dp))
+                            .heightIn(min = 48.dp)
+                            .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
                             .testTag("remote_switch_kids_button")
                     ) {
-                        Icon(Icons.Default.ChildCare, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Bật Trẻ em (${limitMinutes}p)")
+                        Icon(Icons.Default.ChildCare, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("Bật Trẻ em (${limitMinutes}p)", maxLines = 1)
                     }
 
                     Button(
                         onClick = onRemoteSwitchFamily,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = semantic.family,
                             contentColor = Color(0xFF0A0F2C)
                         ),
                         modifier = Modifier
                             .weight(1f)
-                            .height(52.dp)
-                            .tvFocusHighlight(shape = RoundedCornerShape(26.dp))
+                            .heightIn(min = 48.dp)
+                            .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
                             .testTag("remote_switch_family_button")
                     ) {
-                        Icon(Icons.Default.FamilyRestroom, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Chế độ Gia đình")
+                        Icon(Icons.Default.FamilyRestroom, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("Chế độ Gia đình", maxLines = 1)
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    FilledTonalButton(
-                        onClick = onRemoteGrantHour,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
-                            .testTag("remote_grant_hour_button")
+                if (isConnected) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(Icons.Default.AddAlarm, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Cấp thêm 1h")
-                    }
-
-                    FilledTonalButton(
-                        onClick = onRemoteFetchReport,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
-                            .testTag("remote_fetch_report_button")
-                    ) {
-                        Icon(Icons.Default.BarChart, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Báo cáo TV")
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Button(
-                        onClick = onRemotePowerOffTv,
-                        enabled = !remoteState.isConnecting,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = semantic.locked,
-                            contentColor = Color.White
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(52.dp)
-                            .tvFocusHighlight(shape = RoundedCornerShape(26.dp), focusedBorderColor = Color.White)
-                            .testTag("remote_power_off_button")
-                    ) {
-                        Icon(Icons.Default.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Tắt TV ngay (1 chạm)")
-                    }
-
-                    if (isConnected && liveStatus!!.isTvStandbyBlackout) {
                         FilledTonalButton(
-                            onClick = onRemoteWakeTv,
+                            onClick = onRemoteGrantHour,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(52.dp)
-                                .tvFocusHighlight(shape = RoundedCornerShape(26.dp))
-                                .testTag("remote_wake_tv_button")
+                                .heightIn(min = 48.dp)
+                                .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
+                                .testTag("remote_grant_hour_button")
                         ) {
-                            Icon(Icons.Default.WbSunny, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Default.AddAlarm, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Mở lại TV")
+                            Text("Cấp thêm 1h", maxLines = 1)
+                        }
+
+                        FilledTonalButton(
+                            onClick = onRemoteFetchReport,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
+                                .testTag("remote_fetch_report_button")
+                        ) {
+                            Icon(Icons.Default.BarChart, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Báo cáo TV", maxLines = 1)
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = onRemotePowerOffTv,
+                            enabled = !remoteState.isConnecting,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = semantic.locked,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(50.dp)
+                                .tvFocusHighlight(shape = RoundedCornerShape(25.dp), focusedBorderColor = Color.White)
+                                .testTag("remote_power_off_button")
+                        ) {
+                            Icon(Icons.Default.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Tắt TV ngay (1 chạm)")
+                        }
+
+                        if (liveStatus!!.isTvStandbyBlackout) {
+                            FilledTonalButton(
+                                onClick = onRemoteWakeTv,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(50.dp)
+                                    .tvFocusHighlight(shape = RoundedCornerShape(25.dp))
+                                    .testTag("remote_wake_tv_button")
+                            ) {
+                                Icon(Icons.Default.WbSunny, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Mở lại TV")
+                            }
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = onRemoteGrantHour,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
+                                .testTag("remote_grant_hour_button")
+                        ) {
+                            Icon(Icons.Default.AddAlarm, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Thêm 1h", maxLines = 1)
+                        }
+
+                        FilledTonalButton(
+                            onClick = onRemoteFetchReport,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
+                                .testTag("remote_fetch_report_button")
+                        ) {
+                            Icon(Icons.Default.BarChart, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Báo cáo", maxLines = 1)
+                        }
+
+                        Button(
+                            onClick = onRemotePowerOffTv,
+                            enabled = !remoteState.isConnecting,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = semantic.locked,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .tvFocusHighlight(shape = RoundedCornerShape(24.dp), focusedBorderColor = Color.White)
+                                .testTag("remote_power_off_button")
+                        ) {
+                            Icon(Icons.Default.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Tắt TV", maxLines = 1)
                         }
                     }
                 }
@@ -626,8 +670,8 @@ fun PhoneRemoteScreen(
             tonalElevation = 3.dp
         ) {
             Column(
-                modifier = Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -646,8 +690,8 @@ fun PhoneRemoteScreen(
                 }
 
                 Text(
-                    text = "Trên màn hình TV, bấm \"Hiện mã QR & Mã số ghép nối\" rồi quét hoặc nhập 6 số dưới đây.",
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = "Mở \"Hiện mã QR & Mã số\" trên TV rồi quét hoặc nhập 6 số:",
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
@@ -660,8 +704,8 @@ fun PhoneRemoteScreen(
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(50.dp)
-                        .tvFocusHighlight(shape = RoundedCornerShape(25.dp))
+                        .height(48.dp)
+                        .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
                         .testTag("scan_qr_button")
                 ) {
                     Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -669,15 +713,14 @@ fun PhoneRemoteScreen(
                     Text("Quét mã QR trên màn hình TV")
                 }
 
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedTextField(
                         value = remoteState.pairingCodeInput,
                         onValueChange = onPairingCodeChange,
-                        label = { Text("Mã ghép nối 6 số") },
+                        label = { Text("Mã ghép nối 6 số trên màn hình TV") },
                         placeholder = { Text("539204") },
                         leadingIcon = {
                             Icon(Icons.Default.Pin, contentDescription = null)
@@ -685,7 +728,7 @@ fun PhoneRemoteScreen(
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier
-                            .weight(1.4f)
+                            .fillMaxWidth()
                             .testTag("pairing_code_input")
                     )
 
@@ -693,18 +736,20 @@ fun PhoneRemoteScreen(
                         onClick = { onConnectByPairingCode(remoteState.pairingCodeInput) },
                         enabled = remoteState.pairingCodeInput.length == 6 && !remoteState.isConnecting,
                         modifier = Modifier
-                            .weight(1f)
-                            .height(54.dp)
-                            .tvFocusHighlight(shape = RoundedCornerShape(27.dp))
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
                             .testTag("connect_pairing_code_button")
                     ) {
                         if (remoteState.isConnecting) {
                             CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
+                                modifier = Modifier.size(18.dp),
                                 strokeWidth = 2.dp
                             )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Đang kết nối TV...")
                         } else {
-                            Text("Kết nối")
+                            Text("Kết nối bằng mã 6 số")
                         }
                     }
                 }

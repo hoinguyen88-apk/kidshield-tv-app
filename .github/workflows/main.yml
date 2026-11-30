@@ -7,6 +7,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -54,9 +56,23 @@ jobs:
           JAVA_TOOL_OPTIONS: "-Djava.awt.headless=true"
         run: gradle assembleDebug --no-daemon --no-configuration-cache -Djava.awt.headless=true --stacktrace
 
+      - name: Prepare KidShield-TV.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk KidShield-TV.apk
+
       - name: Upload KidShield TV APK
         uses: actions/upload-artifact@v4
         with:
           name: KidShield-TV-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: KidShield-TV.apk
           if-no-files-found: error
+
+      - name: Publish KidShield TV Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: KidShield TV Latest APK
+          body: |
+            Link tải trực tiếp APK cho ứng dụng Downloader trên Xiaomi Google TV:
+            https://github.com/${{ github.repository }}/releases/latest/download/KidShield-TV.apk
+          files: KidShield-TV.apk
+          make_latest: true
