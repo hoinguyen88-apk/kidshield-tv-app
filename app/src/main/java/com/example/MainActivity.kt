@@ -523,6 +523,9 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
                                 onRemotePowerOffTv = viewModel::powerOffRemoteTvDirectly,
                                 onRemoteWakeTv = {
                                     viewModel.requestPinAction(PinAction.REMOTE_WAKE_TV)
+                                },
+                                onRemoteResetPin = {
+                                    viewModel.requestPinAction(PinAction.REMOTE_RESET_PIN)
                                 }
                             )
                         }
@@ -561,7 +564,8 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
                                     viewModel.requestPinAction(PinAction.VERIFY_CHANGE_PIN)
                                 },
                                 onLockParentPanel = viewModel::lockParentPanel,
-                                onRequestDeviceAdmin = requestDeviceAdminSetup
+                                onRequestDeviceAdmin = requestDeviceAdminSetup,
+                                onUpdateParentOwnerName = viewModel::setParentOwnerName
                             )
                         }
                     }
@@ -571,6 +575,7 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
 
         if (guardState.isTvDevice && guardState.deviceRole == DeviceRole.TV_GUARD && guardState.isTvStandbyBlackout) {
             TvStandbyBlackoutOverlay(
+                parentOwnerName = guardState.parentOwnerName,
                 onUnlockWithPin = {
                     viewModel.requestPinAction(PinAction.VERIFY_WAKE_LOCAL_TV)
                 }
@@ -607,6 +612,7 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
 
 @Composable
 private fun TvStandbyBlackoutOverlay(
+    parentOwnerName: String,
     onUnlockWithPin: () -> Unit
 ) {
     BackHandler {
@@ -641,6 +647,12 @@ private fun TvStandbyBlackoutOverlay(
                 text = "TV đã được Phụ huynh tắt từ xa",
                 style = MaterialTheme.typography.titleLarge,
                 color = Color(0xFF94A3B8),
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = "Phụ huynh quản lý: $parentOwnerName • KidShield TV v${BuildConfig.VERSION_NAME}",
+                style = MaterialTheme.typography.labelLarge,
+                color = Color(0xFF38BDF8),
                 textAlign = TextAlign.Center
             )
             Text(
@@ -712,6 +724,21 @@ private fun TvKidsLockoutOverlay(
                 color = Color.White,
                 textAlign = TextAlign.Center
             )
+
+            androidx.compose.material3.Surface(
+                shape = RoundedCornerShape(50),
+                color = Color(0xFF1E293B),
+                modifier = Modifier.testTag("tv_lockout_owner_badge")
+            ) {
+                Text(
+                    text = "Phụ huynh quản lý: ${guardState.parentOwnerName}",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = Color(0xFF38BDF8),
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 7.dp),
+                    textAlign = TextAlign.Center
+                )
+            }
+
             Text(
                 text = if (isCurfew) {
                     "Mạng TV đã ngắt và toàn bộ ứng dụng/trò chơi đã dừng. TV sẽ tự mở lại lúc 06:00 sáng (Chế độ Trẻ em)."
@@ -775,6 +802,13 @@ private fun TvKidsLockoutOverlay(
             ) {
                 Text("Vào Cài đặt Phụ huynh (PIN 8 số)")
             }
+
+            Text(
+                text = "KidShield TV • Phiên bản v${BuildConfig.VERSION_NAME}",
+                style = MaterialTheme.typography.labelMedium,
+                color = Color(0xFF64748B),
+                textAlign = TextAlign.Center
+            )
         }
     }
 }

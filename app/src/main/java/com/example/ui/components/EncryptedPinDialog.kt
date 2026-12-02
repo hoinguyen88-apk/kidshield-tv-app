@@ -4,6 +4,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -71,6 +72,7 @@ import com.example.ui.PinAction
 import com.example.ui.PinModalState
 import com.example.ui.PinStep
 import com.example.ui.theme.LocalKidShieldColors
+import kotlinx.coroutines.delay
 
 @Composable
 fun EncryptedPinDialog(
@@ -86,13 +88,17 @@ fun EncryptedPinDialog(
 
     val semantic = LocalKidShieldColors.current
     val firstKeyFocusRequester = remember { FocusRequester() }
-    var stealthMode by remember(state.isVisible) { mutableStateOf(false) }
+    var stealthMode by remember(state.isVisible) { mutableStateOf(true) }
     val titleRes = when (state.step) {
         PinStep.SETUP_NEW -> R.string.pin_setup_title
         PinStep.CONFIRM_NEW -> R.string.pin_confirm_title
         PinStep.ENTER_CURRENT -> R.string.pin_verify_title
     }
     val titleText = when {
+        state.action == PinAction.REMOTE_RESET_PIN && state.step == PinStep.SETUP_NEW ->
+            "Đặt lại mã PIN 8 số cho TV"
+        state.action == PinAction.REMOTE_RESET_PIN && state.step == PinStep.CONFIRM_NEW ->
+            "Xác nhận mã PIN mới cho TV"
         state.step == PinStep.ENTER_CURRENT && state.action == PinAction.REMOTE_WAKE_TV ->
             "Xác nhận PIN để Mở lại TV"
         state.step == PinStep.ENTER_CURRENT && state.action == PinAction.VERIFY_WAKE_LOCAL_TV ->
@@ -102,6 +108,11 @@ fun EncryptedPinDialog(
     val subtitleRes = when (state.step) {
         PinStep.SETUP_NEW, PinStep.CONFIRM_NEW -> R.string.pin_setup_subtitle
         PinStep.ENTER_CURRENT -> R.string.pin_verify_subtitle
+    }
+    val subtitleText = if (state.action == PinAction.REMOTE_RESET_PIN) {
+        "Nhập 8 chữ số mới để cập nhật trực tiếp xuống Xiaomi Google TV đã ghép nối."
+    } else {
+        stringResource(subtitleRes)
     }
 
     LaunchedEffect(state.isVisible, state.step) {
@@ -118,6 +129,18 @@ fun EncryptedPinDialog(
                 .widthIn(max = 460.dp)
                 .fillMaxWidth()
                 .onPreviewKeyEvent { event ->
+                    if (event.nativeKeyEvent.repeatCount > 0) {
+                        val key = event.key
+                        if (key == Key.DirectionCenter ||
+                            key == Key.Enter ||
+                            key == Key.NumPadEnter ||
+                            key == Key.Backspace ||
+                            key == Key.Delete ||
+                            mapKeyToDigit(key) != null
+                        ) {
+                            return@onPreviewKeyEvent true
+                        }
+                    }
                     if (event.type == KeyEventType.KeyDown) {
                         val digit = mapKeyToDigit(event.key)
                         if (digit != null) {
@@ -201,7 +224,7 @@ fun EncryptedPinDialog(
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
-                                    text = if (stealthMode) "Kín đáo: Bật" else "Kín đáo",
+                                    text = if (stealthMode) "Gạch chân 1s" else "Viền sáng",
                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                     color = if (stealthMode) semantic.kidsSafe else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -234,7 +257,7 @@ fun EncryptedPinDialog(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = stringResource(subtitleRes),
+                    text = subtitleText,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center
@@ -399,6 +422,7 @@ fun EncryptedPinDialog(
                         PinActionButton(
                             onClick = onClear,
                             enabled = keypadEnabled && state.enteredInput.isNotEmpty(),
+                            stealthMode = stealthMode,
                             tag = "pin_clear_button"
                         ) {
                             Icon(
@@ -418,6 +442,7 @@ fun EncryptedPinDialog(
                         PinActionButton(
                             onClick = onBackspace,
                             enabled = keypadEnabled && state.enteredInput.isNotEmpty(),
+                            stealthMode = stealthMode,
                             tag = "pin_backspace_button"
                         ) {
                             Icon(
@@ -461,7 +486,25 @@ private fun PinDigitButton(
 ) {
     val shape = RoundedCornerShape(16.dp)
     var isFocused by remember { mutableStateOf(false) }
+    var showBriefUnderline by remember { mutableStateOf(false) }
     val interactionSource = remember { MutableInteractionSource() }
+
+    LaunchedEffect(isFocused, stealthMode) {
+        if (stealthMode && isFocused) {
+            showBriefUnderline = true
+            delay(1000L)
+            showBriefUnderline = false
+        } else {
+            showBriefUnderline = false
+        }
+    }
+
+    val underlineAlpha by animateFloatAsState(
+        targetValue = if (stealthMode && showBriefUnderline && enabled) 1f else 0f,
+        animationSpec = tween(durationMillis = 180),
+        label = "pinUnderlineAlpha"
+    )
+
     val bgColor = if (enabled) {
         MaterialTheme.colorScheme.surfaceVariant
     } else {
@@ -471,12 +514,8 @@ private fun PinDigitButton(
         Modifier
             .onFocusChanged { isFocused = it.isFocused }
             .border(
-                width = if (isFocused) 1.5.dp else 1.dp,
-                color = if (isFocused) {
-                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
-                } else {
-                    MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
-                },
+                width = 1.dp,
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
                 shape = shape
             )
     } else {
@@ -514,6 +553,17 @@ private fun PinDigitButton(
                 MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
             }
         )
+        if (underlineAlpha > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 8.dp)
+                    .width(20.dp)
+                    .height(2.dp)
+                    .clip(RoundedCornerShape(1.dp))
+                    .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f * underlineAlpha))
+            )
+        }
     }
 }
 
@@ -521,21 +571,76 @@ private fun PinDigitButton(
 private fun PinActionButton(
     onClick: () -> Unit,
     enabled: Boolean,
+    stealthMode: Boolean,
     tag: String,
     content: @Composable () -> Unit
 ) {
     val shape = RoundedCornerShape(16.dp)
+    var isFocused by remember { mutableStateOf(false) }
+    var showBriefUnderline by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
+
+    LaunchedEffect(isFocused, stealthMode) {
+        if (stealthMode && isFocused) {
+            showBriefUnderline = true
+            delay(1000L)
+            showBriefUnderline = false
+        } else {
+            showBriefUnderline = false
+        }
+    }
+
+    val underlineAlpha by animateFloatAsState(
+        targetValue = if (stealthMode && showBriefUnderline) 1f else 0f,
+        animationSpec = tween(durationMillis = 180),
+        label = "pinActionUnderlineAlpha"
+    )
+
+    val focusModifier = if (stealthMode) {
+        Modifier
+            .onFocusChanged { isFocused = it.isFocused }
+            .border(
+                width = 1.dp,
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+                shape = shape
+            )
+    } else {
+        Modifier.tvFocusHighlight(shape = shape)
+    }
+
     Box(
         modifier = Modifier
             .size(width = 80.dp, height = 56.dp)
-            .tvFocusHighlight(shape = shape)
+            .then(focusModifier)
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = if (enabled) 0.7f else 0.35f))
-            .clickable(enabled = enabled, onClick = onClick)
+            .let { mod ->
+                if (stealthMode) {
+                    mod.clickable(
+                        enabled = enabled,
+                        interactionSource = interactionSource,
+                        indication = null,
+                        onClick = onClick
+                    )
+                } else {
+                    mod.clickable(enabled = enabled, onClick = onClick)
+                }
+            }
             .testTag(tag),
         contentAlignment = Alignment.Center
     ) {
         content()
+        if (underlineAlpha > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 8.dp)
+                    .width(20.dp)
+                    .height(2.dp)
+                    .clip(RoundedCornerShape(1.dp))
+                    .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f * underlineAlpha))
+            )
+        }
     }
 }
 

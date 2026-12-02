@@ -136,6 +136,24 @@ class GuardPreferences @JvmOverloads constructor(
     val isPinConfigured: Boolean
         get() = !pinHashBase64.isNullOrBlank() && !pinSaltBase64.isNullOrBlank()
 
+    var pinChangeCount: Int
+        get() = prefs.getInt(KEY_PIN_CHANGE_COUNT, 0).coerceAtLeast(0)
+        set(value) {
+            prefs.edit().putInt(KEY_PIN_CHANGE_COUNT, value.coerceAtLeast(0)).commit()
+        }
+
+    var lastPinChangedAtMillis: Long
+        get() = prefs.getLong(KEY_LAST_PIN_CHANGED_AT_MILLIS, 0L)
+        set(value) {
+            prefs.edit().putLong(KEY_LAST_PIN_CHANGED_AT_MILLIS, value.coerceAtLeast(0L)).commit()
+        }
+
+    var lastPinChangedSource: String
+        get() = prefs.getString(KEY_LAST_PIN_CHANGED_SOURCE, "").orEmpty()
+        set(value) {
+            prefs.edit().putString(KEY_LAST_PIN_CHANGED_SOURCE, value).commit()
+        }
+
     var activeSessionId: Long
         get() = prefs.getLong(KEY_ACTIVE_SESSION_ID, -1L)
         set(value) {
@@ -218,6 +236,16 @@ class GuardPreferences @JvmOverloads constructor(
             prefs.edit().putBoolean(KEY_TV_STANDBY_BLACKOUT, value).commit()
         }
 
+    var parentOwnerName: String
+        get() = prefs.getString(KEY_PARENT_OWNER_NAME, DEFAULT_PARENT_OWNER_NAME)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: DEFAULT_PARENT_OWNER_NAME
+        set(value) {
+            val clean = value.trim().ifEmpty { DEFAULT_PARENT_OWNER_NAME }
+            prefs.edit().putString(KEY_PARENT_OWNER_NAME, clean).commit()
+        }
+
     var isAudioMutedByLockout: Boolean
         get() = prefs.getBoolean(KEY_AUDIO_MUTED_BY_LOCKOUT, false)
         set(value) {
@@ -226,6 +254,7 @@ class GuardPreferences @JvmOverloads constructor(
 
     companion object {
         private const val PREFS_NAME = "kidshield_guard_prefs"
+        const val DEFAULT_PARENT_OWNER_NAME = "Hội Nguyễn"
         const val DEFAULT_WATCH_MINUTES = 60
         const val DEFAULT_BREAK_MINUTES = 60
         const val DEFAULT_SESSION_LIMIT_SECONDS = DEFAULT_WATCH_MINUTES * 60
@@ -247,6 +276,9 @@ class GuardPreferences @JvmOverloads constructor(
         private const val KEY_REQUIRE_PIN_FOR_PAIRED_PHONE = "require_pin_for_paired_phone"
         private const val KEY_PIN_HASH = "pin_hash"
         private const val KEY_PIN_SALT = "pin_salt"
+        private const val KEY_PIN_CHANGE_COUNT = "pin_change_count"
+        private const val KEY_LAST_PIN_CHANGED_AT_MILLIS = "last_pin_changed_at_millis"
+        private const val KEY_LAST_PIN_CHANGED_SOURCE = "last_pin_changed_source"
         private const val KEY_ACTIVE_SESSION_ID = "active_session_id"
         private const val KEY_FAILED_ATTEMPTS = "failed_attempts"
         private const val KEY_PIN_COOLDOWN_UNTIL = "pin_cooldown_until"
@@ -258,6 +290,7 @@ class GuardPreferences @JvmOverloads constructor(
         private const val KEY_TV_PAIR_TOKEN = "tv_pair_token"
         private const val KEY_TV_STANDBY_BLACKOUT = "tv_standby_blackout"
         private const val KEY_AUDIO_MUTED_BY_LOCKOUT = "audio_muted_by_lockout"
+        private const val KEY_PARENT_OWNER_NAME = "parent_owner_name"
 
         private fun generatePairingCode(): String {
             val num = SecureRandom().nextInt(900_000) + 100_000

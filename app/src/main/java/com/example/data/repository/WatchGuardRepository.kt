@@ -405,13 +405,19 @@ class WatchGuardRepository(
         syncTvEnforcementImmediatelyLocked()
     }
 
-    suspend fun setupPin(pin: String): Boolean = mutex.withLock {
+    suspend fun setupPin(pin: String, source: String = "Đổi PIN trên TV"): Boolean = mutex.withLock {
         if (!PinCryptoHelper.isValidPinFormat(pin)) return@withLock false
+        val wasConfigured = prefs.isPinConfigured
         val (hash, salt) = PinCryptoHelper.hashPin(pin)
         prefs.pinHashBase64 = hash
         prefs.pinSaltBase64 = salt
         prefs.failedPinAttempts = 0
         prefs.pinCooldownUntilMillis = 0L
+        if (wasConfigured) {
+            prefs.pinChangeCount = prefs.pinChangeCount + 1
+        }
+        prefs.lastPinChangedAtMillis = System.currentTimeMillis()
+        prefs.lastPinChangedSource = source
         isParentUnlockedInApp = true
         refreshSnapshotLocked()
         true
@@ -613,6 +619,11 @@ class WatchGuardRepository(
         refreshSnapshotLocked()
     }
 
+    suspend fun setParentOwnerName(name: String) = mutex.withLock {
+        prefs.parentOwnerName = name
+        refreshSnapshotLocked()
+    }
+
     fun saveLastRemoteTv(host: String, port: Int, pairToken: String = "") {
         prefs.lastRemoteTvHost = host
         prefs.lastRemoteTvPort = port
@@ -777,7 +788,11 @@ class WatchGuardRepository(
             isTvStandbyBlackout = isTvGuard && prefs.isTvStandbyBlackout,
             lastRemoteTvHost = prefs.lastRemoteTvHost,
             lastRemoteTvPort = prefs.lastRemoteTvPort,
-            lastRemotePairToken = prefs.lastRemotePairToken
+            lastRemotePairToken = prefs.lastRemotePairToken,
+            pinChangeCount = prefs.pinChangeCount,
+            lastPinChangedAtMillis = prefs.lastPinChangedAtMillis,
+            lastPinChangedSource = prefs.lastPinChangedSource,
+            parentOwnerName = prefs.parentOwnerName
         )
     }
 
@@ -844,7 +859,11 @@ class WatchGuardRepository(
             isTvStandbyBlackout = isTvGuard && prefs.isTvStandbyBlackout,
             lastRemoteTvHost = prefs.lastRemoteTvHost,
             lastRemoteTvPort = prefs.lastRemoteTvPort,
-            lastRemotePairToken = prefs.lastRemotePairToken
+            lastRemotePairToken = prefs.lastRemotePairToken,
+            pinChangeCount = prefs.pinChangeCount,
+            lastPinChangedAtMillis = prefs.lastPinChangedAtMillis,
+            lastPinChangedSource = prefs.lastPinChangedSource,
+            parentOwnerName = prefs.parentOwnerName
         )
     }
 

@@ -55,7 +55,11 @@ data class GuardState(
     val isTvStandbyBlackout: Boolean = false,
     val lastRemoteTvHost: String = "",
     val lastRemoteTvPort: Int = 8745,
-    val lastRemotePairToken: String = ""
+    val lastRemotePairToken: String = "",
+    val pinChangeCount: Int = 0,
+    val lastPinChangedAtMillis: Long = 0L,
+    val lastPinChangedSource: String = "",
+    val parentOwnerName: String = "Hội Nguyễn"
 )
 
 data class DailyUsagePoint(

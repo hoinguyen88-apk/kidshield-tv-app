@@ -23,9 +23,11 @@ import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.ChildCare
 import androidx.compose.material.icons.filled.EnhancedEncryption
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NightlightRound
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Pin
 import androidx.compose.material.icons.filled.PowerSettingsNew
@@ -39,10 +41,15 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,6 +59,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.R
 import com.example.data.model.DeviceRole
 import com.example.data.model.GuardState
@@ -76,6 +84,7 @@ fun SettingsScreen(
     onChangePin: () -> Unit,
     onLockParentPanel: () -> Unit,
     onRequestDeviceAdmin: () -> Unit = {},
+    onUpdateParentOwnerName: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val isParentRemote = guardState.deviceRole == DeviceRole.PARENT_REMOTE
@@ -138,6 +147,7 @@ fun SettingsScreen(
                     )
                 }
             }
+            AppVersionInfoCard(ownerName = guardState.parentOwnerName)
             return@Column
         }
 
@@ -502,6 +512,62 @@ fun SettingsScreen(
             }
         }
 
+        // Parent Owner Name Card
+        var ownerInput by remember(guardState.parentOwnerName) { mutableStateOf(guardState.parentOwnerName) }
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Person,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Column {
+                        Text(
+                            text = "Tên Phụ huynh hiển thị khi hết giờ xem",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Hiện trên màn hình khóa TV khi hết số giờ xem",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = ownerInput,
+                    onValueChange = { ownerInput = it },
+                    label = { Text("Tên Phụ huynh") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_parent_owner_input")
+                )
+                FilledTonalButton(
+                    onClick = { onUpdateParentOwnerName(ownerInput) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
+                        .testTag("settings_save_owner_button")
+                ) {
+                    Text("Lưu tên Phụ huynh")
+                }
+            }
+        }
+
         // Parent Actions
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             FilledTonalButton(
@@ -543,6 +609,46 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Khóa lại khu vực Phụ huynh")
                 }
+            }
+        }
+
+        AppVersionInfoCard(ownerName = guardState.parentOwnerName)
+    }
+}
+
+@Composable
+private fun AppVersionInfoCard(ownerName: String) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_version_card"),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 1.dp
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Info,
+                contentDescription = "Thông tin phiên bản",
+                tint = MaterialTheme.colorScheme.primary
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Phiên bản ứng dụng: v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "Phụ huynh quản lý: $ownerName",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }

@@ -20,6 +20,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.example.BuildConfig
 import com.example.MainActivity
 import com.example.data.model.GuardState
 import com.example.data.model.LockReason
@@ -30,6 +31,7 @@ class TvLockOverlayController(private val context: Context) {
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
     private var rootView: View? = null
     private var titleView: TextView? = null
+    private var ownerView: TextView? = null
     private var subtitleView: TextView? = null
     private var countdownBadgeView: TextView? = null
     private var unlockButton: Button? = null
@@ -52,6 +54,7 @@ class TvLockOverlayController(private val context: Context) {
         runCatching { windowManager?.removeViewImmediate(view) }
         rootView = null
         titleView = null
+        ownerView = null
         subtitleView = null
         countdownBadgeView = null
         unlockButton = null
@@ -96,7 +99,7 @@ class TvLockOverlayController(private val context: Context) {
         }
 
         val brandTag = TextView(context).apply {
-            text = "KIDSHIELD TV • ĐANG KHÓA BẢO VỆ"
+            text = "KIDSHIELD TV v${BuildConfig.VERSION_NAME} • ĐANG KHÓA BẢO VỆ"
             setTextColor(Color.parseColor("#38BDF8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
@@ -108,14 +111,29 @@ class TvLockOverlayController(private val context: Context) {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setPadding(0, dp(12), 0, dp(8))
+            setPadding(0, dp(12), 0, dp(6))
+        }
+
+        val ownerBadgeBg = GradientDrawable().apply {
+            setColor(Color.parseColor("#2238BDF8"))
+            cornerRadius = dp(999).toFloat()
+            setStroke(dp(1), Color.parseColor("#6638BDF8"))
+        }
+
+        val owner = TextView(context).apply {
+            background = ownerBadgeBg
+            setTextColor(Color.parseColor("#BAE6FD"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(6), dp(16), dp(6))
         }
 
         val subtitle = TextView(context).apply {
             setTextColor(Color.parseColor("#CBD5E1"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, dp(16))
+            setPadding(0, dp(10), 0, dp(16))
         }
 
         val badgeBg = GradientDrawable().apply {
@@ -182,6 +200,13 @@ class TvLockOverlayController(private val context: Context) {
 
         card.addView(brandTag)
         card.addView(title)
+        val ownerLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = dp(2)
+        }
+        card.addView(owner, ownerLp)
         card.addView(subtitle)
         card.addView(countdown)
 
@@ -229,6 +254,7 @@ class TvLockOverlayController(private val context: Context) {
         if (added) {
             rootView = container
             titleView = title
+            ownerView = owner
             subtitleView = subtitle
             countdownBadgeView = countdown
             unlockButton = btn
@@ -266,6 +292,7 @@ class TvLockOverlayController(private val context: Context) {
         }
 
         titleView?.text = titleText
+        ownerView?.text = "Phụ huynh quản lý: ${state.parentOwnerName}"
         subtitleView?.text = subtitleText
         countdownBadgeView?.text = badgeText
     }

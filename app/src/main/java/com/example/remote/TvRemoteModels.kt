@@ -9,7 +9,8 @@ enum class RemoteCommandAction {
     GRANT_1H,
     TOGGLE_PAUSE,
     POWER_OFF_TV,
-    WAKE_TV
+    WAKE_TV,
+    RESET_PIN
 }
 
 data class DiscoveredTvDevice(
@@ -43,7 +44,11 @@ data class RemoteTvStatus(
     val isOverlayPermissionGranted: Boolean = false,
     val isTvStandbyBlackout: Boolean = false,
     val requirePinForPairedPhone: Boolean = false,
-    val pairToken: String = ""
+    val pairToken: String = "",
+    val pinChangeCount: Int = 0,
+    val lastPinChangedAtMillis: Long = 0L,
+    val lastPinChangedSource: String = "",
+    val tvAppVersion: String = ""
 )
 
 sealed class RemoteCommandResult {

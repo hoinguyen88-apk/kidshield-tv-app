@@ -497,7 +497,11 @@ class TvRemoteClient(private val context: Context) {
             isOverlayPermissionGranted = json.optBoolean("isOverlayPermissionGranted", false),
             isTvStandbyBlackout = json.optBoolean("isTvStandbyBlackout", false),
             requirePinForPairedPhone = json.optBoolean("requirePinForPairedPhone", false),
-            pairToken = pairToken
+            pairToken = pairToken,
+            pinChangeCount = json.optInt("pinChangeCount", 0).coerceAtLeast(0),
+            lastPinChangedAtMillis = json.optLong("lastPinChangedAtMillis", 0L).coerceAtLeast(0L),
+            lastPinChangedSource = json.optString("lastPinChangedSource", ""),
+            tvAppVersion = json.optString("appVersion", "")
         )
     }
 

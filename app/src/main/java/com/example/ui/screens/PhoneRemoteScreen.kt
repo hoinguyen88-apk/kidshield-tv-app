@@ -1,11 +1,21 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.app.Activity
+import android.app.KeyguardManager
+import android.content.Context
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,21 +38,25 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddAlarm
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.CastConnected
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChildCare
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FamilyRestroom
 import androidx.compose.material.icons.filled.LinkOff
+import androidx.compose.material.icons.filled.LockReset
 import androidx.compose.material.icons.filled.Pin
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -64,13 +78,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.BuildConfig
 import com.example.data.model.DeviceRole
 import com.example.data.model.GuardState
 import com.example.data.model.LockReason
@@ -81,6 +99,9 @@ import com.example.ui.components.WeeklyChartCanvas
 import com.example.ui.components.formatMinutesSeconds
 import com.example.ui.components.tvFocusHighlight
 import com.example.ui.theme.LocalKidShieldColors
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun PhoneRemoteScreen(
@@ -102,6 +123,7 @@ fun PhoneRemoteScreen(
     onRemoteFetchReport: () -> Unit,
     onRemotePowerOffTv: () -> Unit,
     onRemoteWakeTv: () -> Unit,
+    onRemoteResetPin: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     DisposableEffect(Unit) {
@@ -114,6 +136,33 @@ fun PhoneRemoteScreen(
     var remoteDayIndex by remember { mutableIntStateOf(6) }
     var showManualIp by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
+    var showConfirmResetPinNoLock by remember { mutableStateOf(false) }
+
+    val deviceCredentialLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            onRemoteResetPin()
+        }
+    }
+
+    val startResetPinWithPhoneAuth: () -> Unit = {
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km != null && km.isDeviceSecure) {
+            @Suppress("DEPRECATION")
+            val authIntent = km.createConfirmDeviceCredentialIntent(
+                "Xác nhận chủ điện thoại",
+                "Mở khóa để đặt lại mã PIN 8 số cho Xiaomi Google TV"
+            )
+            if (authIntent != null) {
+                deviceCredentialLauncher.launch(authIntent)
+            } else {
+                showConfirmResetPinNoLock = true
+            }
+        } else {
+            showConfirmResetPinNoLock = true
+        }
+    }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -135,6 +184,31 @@ fun PhoneRemoteScreen(
         } else {
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
+    }
+
+    if (showConfirmResetPinNoLock) {
+        AlertDialog(
+            onDismissRequest = { showConfirmResetPinNoLock = false },
+            title = { Text("Đặt lại mã PIN 8 số cho TV?") },
+            text = {
+                Text("Mã PIN mới bạn nhập trên điện thoại sẽ thay thế ngay mã PIN hiện tại trên Xiaomi Google TV và được ghi nhận vào lịch sử thay đổi PIN.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showConfirmResetPinNoLock = false
+                        onRemoteResetPin()
+                    }
+                ) {
+                    Text("Tiếp tục đặt PIN mới")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmResetPinNoLock = false }) {
+                    Text("Hủy")
+                }
+            }
+        )
     }
 
     Column(
@@ -171,9 +245,9 @@ fun PhoneRemoteScreen(
                 )
                 Text(
                     text = if (guardState.deviceRole == DeviceRole.PARENT_REMOTE) {
-                        "Điện thoại Phụ huynh • Không bật VPN trên máy này"
+                        "Điện thoại Phụ huynh • v${BuildConfig.VERSION_NAME}"
                     } else {
-                        "Kết nối TV cùng Wi-Fi, kể cả khi TV đã ngắt mạng"
+                        "Kết nối TV cùng Wi-Fi • v${BuildConfig.VERSION_NAME}"
                     },
                     style = MaterialTheme.typography.labelMedium,
                     color = if (guardState.deviceRole == DeviceRole.PARENT_REMOTE) {
@@ -225,7 +299,8 @@ fun PhoneRemoteScreen(
                             )
                             Text(
                                 text = if (isConnected) {
-                                    "${liveStatus!!.host} • Giờ TV: ${liveStatus.currentClockFormatted}"
+                                    val tvVer = liveStatus!!.tvAppVersion.takeIf { it.isNotBlank() }?.let { " • v$it" }.orEmpty()
+                                    "${liveStatus.host} • Giờ TV: ${liveStatus.currentClockFormatted}$tvVer"
                                 } else {
                                     "Ghép nối QR hoặc mã 6 số bên dưới để điều khiển"
                                 },
@@ -402,45 +477,151 @@ fun PhoneRemoteScreen(
                 }
 
                 val limitMinutes = liveStatus?.watchLimitMinutes ?: guardState.watchLimitMinutes
+                val kidsActive = isConnected && !isFamily
+                val familyActive = isConnected && isFamily
+                val glowTransition = rememberInfiniteTransition(label = "activeModeGlow")
+                val glowAlpha by glowTransition.animateFloat(
+                    initialValue = 0.45f,
+                    targetValue = 1.0f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(durationMillis = 1000),
+                        repeatMode = RepeatMode.Reverse
+                    ),
+                    label = "glowPulse"
+                )
+                val kidsRingColor = semantic.kidsSafe
+                val familyRingColor = Color(0xFFFDE047)
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Button(
-                        onClick = onRemoteSwitchKids,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary
-                        ),
+                    val kidsShape = RoundedCornerShape(24.dp)
+                    Box(
                         modifier = Modifier
                             .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
-                            .testTag("remote_switch_kids_button")
+                            .then(
+                                if (kidsActive) {
+                                    Modifier
+                                        .drawBehind {
+                                            drawRoundRect(
+                                                color = kidsRingColor.copy(alpha = 0.38f * glowAlpha),
+                                                cornerRadius = CornerRadius(24.dp.toPx(), 24.dp.toPx()),
+                                                style = Stroke(width = 8.dp.toPx())
+                                            )
+                                        }
+                                        .border(
+                                            width = 2.5.dp,
+                                            color = kidsRingColor.copy(alpha = 0.75f + 0.25f * glowAlpha),
+                                            shape = kidsShape
+                                        )
+                                } else {
+                                    Modifier
+                                }
+                            )
                     ) {
-                        Icon(Icons.Default.ChildCare, contentDescription = null, modifier = Modifier.size(17.dp))
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text("Bật Trẻ em (${limitMinutes}p)", maxLines = 1)
+                        Button(
+                            onClick = onRemoteSwitchKids,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            border = if (!kidsActive && isConnected) {
+                                BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                            } else {
+                                null
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = when {
+                                    kidsActive -> semantic.kidsSafe
+                                    !isConnected -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.surfaceVariant
+                                },
+                                contentColor = when {
+                                    kidsActive -> Color(0xFF042F1E)
+                                    !isConnected -> MaterialTheme.colorScheme.onPrimary
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 50.dp)
+                                .tvFocusHighlight(shape = kidsShape)
+                                .testTag("remote_switch_kids_button")
+                        ) {
+                            Icon(
+                                imageVector = if (kidsActive) Icons.Default.CheckCircle else Icons.Default.ChildCare,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = if (kidsActive) "Trẻ em (${limitMinutes}p)" else "Bật Trẻ em (${limitMinutes}p)",
+                                maxLines = 1,
+                                fontWeight = if (kidsActive) FontWeight.Bold else FontWeight.Medium
+                            )
+                        }
                     }
 
-                    Button(
-                        onClick = onRemoteSwitchFamily,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = semantic.family,
-                            contentColor = Color(0xFF0A0F2C)
-                        ),
+                    val familyShape = RoundedCornerShape(24.dp)
+                    Box(
                         modifier = Modifier
                             .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
-                            .testTag("remote_switch_family_button")
+                            .then(
+                                if (familyActive) {
+                                    Modifier
+                                        .drawBehind {
+                                            drawRoundRect(
+                                                color = familyRingColor.copy(alpha = 0.42f * glowAlpha),
+                                                cornerRadius = CornerRadius(24.dp.toPx(), 24.dp.toPx()),
+                                                style = Stroke(width = 8.dp.toPx())
+                                            )
+                                        }
+                                        .border(
+                                            width = 2.5.dp,
+                                            color = familyRingColor.copy(alpha = 0.78f + 0.22f * glowAlpha),
+                                            shape = familyShape
+                                        )
+                                } else {
+                                    Modifier
+                                }
+                            )
                     ) {
-                        Icon(Icons.Default.FamilyRestroom, contentDescription = null, modifier = Modifier.size(17.dp))
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text("Chế độ Gia đình", maxLines = 1)
+                        Button(
+                            onClick = onRemoteSwitchFamily,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            border = if (!familyActive && isConnected) {
+                                BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                            } else {
+                                null
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = when {
+                                    familyActive -> semantic.family
+                                    !isConnected -> semantic.family
+                                    else -> MaterialTheme.colorScheme.surfaceVariant
+                                },
+                                contentColor = when {
+                                    familyActive -> Color(0xFF0A0F2C)
+                                    !isConnected -> Color(0xFF0A0F2C)
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 50.dp)
+                                .tvFocusHighlight(shape = familyShape)
+                                .testTag("remote_switch_family_button")
+                        ) {
+                            Icon(
+                                imageVector = if (familyActive) Icons.Default.CheckCircle else Icons.Default.FamilyRestroom,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "Chế độ Gia đình",
+                                maxLines = 1,
+                                fontWeight = if (familyActive) FontWeight.Bold else FontWeight.Medium
+                            )
+                        }
                     }
                 }
 
@@ -571,6 +752,78 @@ fun PhoneRemoteScreen(
 
                 if (isConnected) {
                     val connectedStatus = liveStatus!!
+                    val hasPinChanges = connectedStatus.pinChangeCount > 0
+                    val lastChangeFormatted = if (connectedStatus.lastPinChangedAtMillis > 0L) {
+                        SimpleDateFormat("HH:mm dd/MM", Locale.getDefault())
+                            .format(Date(connectedStatus.lastPinChangedAtMillis))
+                    } else {
+                        null
+                    }
+
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = if (hasPinChanges) {
+                            semantic.warningContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("remote_pin_change_report_card")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Security,
+                                contentDescription = null,
+                                tint = if (hasPinChanges) semantic.warning else semantic.kidsSafe,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Báo cáo thay đổi mã PIN TV: ${connectedStatus.pinChangeCount} lần",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (hasPinChanges) semantic.warning else MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (lastChangeFormatted != null) {
+                                        val src = connectedStatus.lastPinChangedSource.ifBlank { "Trên TV" }
+                                        "Lần gần nhất: $lastChangeFormatted ($src)"
+                                    } else {
+                                        "Chưa có thay đổi PIN nào được ghi nhận"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    FilledTonalButton(
+                        onClick = startResetPinWithPhoneAuth,
+                        enabled = remoteState.connectedPairToken.isNotBlank() && !remoteState.isConnecting,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .tvFocusHighlight(shape = RoundedCornerShape(25.dp))
+                            .testTag("remote_reset_pin_button")
+                    ) {
+                        Icon(Icons.Default.LockReset, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            if (remoteState.connectedPairToken.isNotBlank()) {
+                                "Đặt lại mã PIN 8 số cho TV"
+                            } else {
+                                "Ghép nối QR/6 số để đặt lại PIN TV"
+                            }
+                        )
+                    }
+
                     Text(
                         text = if (connectedStatus.isDeviceAdminActive) {
                             "Quyền tắt màn hình TV (Device Admin): Đã bật — bấm Tắt TV sẽ đưa màn hình vào chế độ ngủ ngay."
@@ -980,6 +1233,16 @@ fun PhoneRemoteScreen(
                 }
             }
         }
+
+        Text(
+            text = "KidShield TV • Phiên bản v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier
+                .align(Alignment.CenterHorizontally)
+                .padding(vertical = 4.dp)
+                .testTag("remote_version_footer")
+        )
     }
 
     if (showQrScanner) {

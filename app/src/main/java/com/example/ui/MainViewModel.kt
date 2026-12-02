@@ -39,7 +39,8 @@ enum class PinAction {
     REMOTE_GRANT_1H,
     REMOTE_TOGGLE_PAUSE,
     REMOTE_FETCH_REPORT,
-    REMOTE_WAKE_TV
+    REMOTE_WAKE_TV,
+    REMOTE_RESET_PIN
 }
 
 enum class PinStep {
@@ -114,6 +115,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var discoveryJob: Job? = null
     private var pollingJob: Job? = null
     private var autoConnectSuppressed: Boolean = false
+    private var lastTvKeyAcceptedMs: Long = 0L
 
     fun selectReportDay(index: Int) {
         _selectedDayIndex.value = index.coerceIn(0, 6)
@@ -402,7 +404,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             PinAction.REMOTE_GRANT_1H,
             PinAction.REMOTE_TOGGLE_PAUSE,
             PinAction.REMOTE_FETCH_REPORT,
-            PinAction.REMOTE_WAKE_TV
+            PinAction.REMOTE_WAKE_TV,
+            PinAction.REMOTE_RESET_PIN
         )
         if (isRemoteAction) {
             val remote = _phoneRemoteState.value
@@ -410,6 +413,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val msg = "Chưa kết nối tới Xiaomi TV — hãy quét mã QR hoặc nhập mã 6 số để ghép nối trước."
                 _phoneRemoteState.update { it.copy(connectionError = msg) }
                 _statusBannerMessage.value = msg
+                return
+            }
+            if (action == PinAction.REMOTE_RESET_PIN) {
+                if (remote.connectedPairToken.isBlank()) {
+                    val msg = "Cần ghép nối bằng mã QR hoặc mã 6 số để đặt lại mã PIN TV."
+                    _phoneRemoteState.update { it.copy(connectionError = msg) }
+                    _statusBannerMessage.value = msg
+                    return
+                }
+                openPinDialog(action = action, isRemoteAction = true)
                 return
             }
             val requiresPin = remote.remoteStatus?.requirePinForPairedPhone ?: false
@@ -479,7 +492,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             action
         }
-        val step = if (actualAction == PinAction.SETUP_INITIAL) {
+        val step = if (actualAction == PinAction.SETUP_INITIAL || actualAction == PinAction.REMOTE_RESET_PIN) {
             PinStep.SETUP_NEW
         } else {
             PinStep.ENTER_CURRENT
@@ -517,6 +530,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ) return
         if (state.enteredInput.length >= PinCryptoHelper.PIN_LENGTH) return
 
+        if (!state.isRemoteVerification && guardState.value.isTvDevice) {
+            val nowMs = System.nanoTime() / 1_000_000L
+            if (nowMs - lastTvKeyAcceptedMs < TV_KEY_DEBOUNCE_MS) return
+            lastTvKeyAcceptedMs = nowMs
+        }
+
         val nextInput = state.enteredInput + digit.toString()
         val digest = PinCryptoHelper.computeMaskedVisualDigest(nextInput, state.sessionNonce)
         _pinModalState.update {
@@ -540,6 +559,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun onPinBackspace() {
         val state = _pinModalState.value
         if (!state.isVisible || state.enteredInput.isEmpty()) return
+        if (!state.isRemoteVerification && guardState.value.isTvDevice) {
+            val nowMs = System.nanoTime() / 1_000_000L
+            if (nowMs - lastTvKeyAcceptedMs < TV_KEY_DEBOUNCE_MS) return
+            lastTvKeyAcceptedMs = nowMs
+        }
         val nextInput = state.enteredInput.dropLast(1)
         _pinModalState.update {
             it.copy(
@@ -565,7 +589,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleCompletePin(pin: String) {
         val modal = _pinModalState.value
         viewModelScope.launch {
-            if (modal.isRemoteVerification) {
+            if (modal.isRemoteVerification && modal.action != PinAction.REMOTE_RESET_PIN) {
                 handleRemotePinVerification(modal.action, pin)
                 return@launch
             }
@@ -588,10 +612,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 PinStep.CONFIRM_NEW -> {
                     if (pin == modal.pendingNewPin) {
-                        repository.setupPin(pin)
-                        _pinModalState.value = PinModalState(isVisible = false)
-                        _statusBannerMessage.value = "Đã thiết lập mã PIN 8 số mã hóa thành công"
-                        executePostVerificationAction(modal.action)
+                        if (modal.action == PinAction.REMOTE_RESET_PIN) {
+                            val remote = _phoneRemoteState.value
+                            val host = remote.connectedHost
+                            val token = remote.connectedPairToken
+                            if (host == null || token.isBlank()) {
+                                _pinModalState.value = PinModalState(isVisible = false)
+                                _statusBannerMessage.value = "Mất kết nối ghép đôi với TV"
+                                return@launch
+                            }
+                            when (
+                                val result = remoteClient.sendCommand(
+                                    host = host,
+                                    port = remote.connectedPort,
+                                    pin = pin,
+                                    action = RemoteCommandAction.RESET_PIN,
+                                    pairToken = token
+                                )
+                            ) {
+                                is RemoteCommandResult.Success -> {
+                                    _pinModalState.value = PinModalState(isVisible = false)
+                                    result.updatedStatus?.let { updated ->
+                                        _phoneRemoteState.update { it.copy(remoteStatus = updated) }
+                                    }
+                                    _statusBannerMessage.value = result.message
+                                }
+                                is RemoteCommandResult.Failure -> {
+                                    val nonce = PinCryptoHelper.generateSessionNonce()
+                                    _pinModalState.update {
+                                        it.copy(
+                                            step = PinStep.SETUP_NEW,
+                                            pendingNewPin = "",
+                                            enteredInput = "",
+                                            maskedDigestPreview = PinCryptoHelper.computeMaskedVisualDigest("", nonce),
+                                            shuffledDigits = nextKeypadDigits(),
+                                            errorMessage = result.message,
+                                            sessionNonce = nonce
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            val source = if (modal.action == PinAction.SETUP_INITIAL) {
+                                "Thiết lập lần đầu trên TV"
+                            } else {
+                                "Đổi PIN trên TV"
+                            }
+                            repository.setupPin(pin, source = source)
+                            _pinModalState.value = PinModalState(isVisible = false)
+                            _statusBannerMessage.value = "Đã thiết lập mã PIN 8 số mã hóa thành công"
+                            executePostVerificationAction(modal.action)
+                        }
                     } else {
                         val nonce = PinCryptoHelper.generateSessionNonce()
                         _pinModalState.update {
@@ -866,6 +937,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setParentOwnerName(name: String) {
+        viewModelScope.launch {
+            repository.setParentOwnerName(name)
+            _statusBannerMessage.value = "Đã lưu tên Phụ huynh: ${name.trim().ifEmpty { "Hội Nguyễn" }}"
+        }
+    }
+
     fun lockParentPanel() {
         viewModelScope.launch {
             repository.lockParentPanel()
@@ -876,5 +954,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         discoveryJob?.cancel()
         pollingJob?.cancel()
         super.onCleared()
+    }
+
+    companion object {
+        const val TV_KEY_DEBOUNCE_MS = 260L
     }
 }

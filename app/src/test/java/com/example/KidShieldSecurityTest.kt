@@ -227,4 +227,33 @@ class KidShieldSecurityTest {
         assertFalse(repo.guardState.value.isNetworkBlocked)
         assertFalse(repo.guardState.value.isKidsLockedOut)
     }
+
+    @Test
+    fun `pin change counter increments on subsequent changes and updates verification`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = GuardPreferences(context, forceTvDeviceForTest = true).apply {
+            pinHashBase64 = null
+            pinSaltBase64 = null
+            pinChangeCount = 0
+            lastPinChangedAtMillis = 0L
+            lastPinChangedSource = ""
+        }
+        val repo = WatchGuardRepository(context, prefs, FakeWatchDao())
+
+        assertTrue(repo.setupPin("11223344", source = "Thiết lập lần đầu trên TV"))
+        assertEquals(0, repo.guardState.value.pinChangeCount)
+        assertEquals("Thiết lập lần đầu trên TV", repo.guardState.value.lastPinChangedSource)
+        assertEquals(com.example.data.model.PinVerifyResult.Success, repo.verifyPin("11223344"))
+
+        assertTrue(repo.setupPin("55667788", source = "Đổi PIN trên TV"))
+        assertEquals(1, repo.guardState.value.pinChangeCount)
+        assertEquals("Đổi PIN trên TV", repo.guardState.value.lastPinChangedSource)
+        assertTrue(repo.verifyPin("11223344") is com.example.data.model.PinVerifyResult.WrongPin)
+        assertEquals(com.example.data.model.PinVerifyResult.Success, repo.verifyPin("55667788"))
+
+        assertTrue(repo.setupPin("87654321", source = "Đặt lại từ Điện thoại"))
+        assertEquals(2, repo.guardState.value.pinChangeCount)
+        assertEquals("Đặt lại từ Điện thoại", repo.guardState.value.lastPinChangedSource)
+        assertEquals(com.example.data.model.PinVerifyResult.Success, repo.verifyPin("87654321"))
+    }
 }

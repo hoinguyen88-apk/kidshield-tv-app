@@ -4,10 +4,12 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
+import com.example.BuildConfig
 import com.example.data.model.LockReason
 import com.example.data.model.PinVerifyResult
 import com.example.data.model.WatchMode
 import com.example.data.repository.WatchGuardRepository
+import com.example.data.security.PinCryptoHelper
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
@@ -234,10 +236,17 @@ class TvRemoteServer(
         val action = runCatching { RemoteCommandAction.valueOf(actionName) }.getOrNull()
             ?: return 400 to errorJson("Lệnh điều khiển không hợp lệ")
 
-        val authorizedByPairToken = !repository.guardState.value.requirePinForPairedPhone &&
-            repository.isValidPairToken(pairToken)
+        val isValidPairedCaller = repository.isValidPairToken(pairToken)
+        val authorizedByPairToken = !repository.guardState.value.requirePinForPairedPhone && isValidPairedCaller
 
-        if (action != RemoteCommandAction.POWER_OFF_TV && !authorizedByPairToken) {
+        if (action == RemoteCommandAction.RESET_PIN) {
+            if (!isValidPairedCaller) {
+                return 401 to errorJson("Chỉ điện thoại đã ghép nối QR/6 số với TV mới được đặt lại mã PIN")
+            }
+            if (!PinCryptoHelper.isValidPinFormat(pin)) {
+                return 400 to errorJson("Mã PIN mới phải gồm đúng 8 chữ số")
+            }
+        } else if (action != RemoteCommandAction.POWER_OFF_TV && !authorizedByPairToken) {
             when (val verify = repository.verifyPin(pin)) {
                 is PinVerifyResult.Success -> Unit
                 is PinVerifyResult.Cooldown -> return 429 to errorJson("Đang tạm khóa ${verify.secondsRemaining}s do nhập sai PIN")
@@ -290,6 +299,13 @@ class TvRemoteServer(
                     "Đã mở lại TV và kết nối mạng"
                 }
             }
+            RemoteCommandAction.RESET_PIN -> {
+                val ok = repository.setupPin(pin, source = "Đặt lại từ Điện thoại")
+                if (!ok) {
+                    return 400 to errorJson("Không thể lưu mã PIN mới lên TV")
+                }
+                "Đã đặt lại mã PIN 8 số mới cho TV thành công"
+            }
         }
 
         return 200 to JSONObject().apply {
@@ -325,6 +341,11 @@ class TvRemoteServer(
             put("isOverlayPermissionGranted", state.isOverlayPermissionGranted)
             put("isTvStandbyBlackout", state.isTvStandbyBlackout)
             put("requirePinForPairedPhone", state.requirePinForPairedPhone)
+            put("pinChangeCount", state.pinChangeCount)
+            put("lastPinChangedAtMillis", state.lastPinChangedAtMillis)
+            put("lastPinChangedSource", state.lastPinChangedSource)
+            put("appVersion", BuildConfig.VERSION_NAME)
+            put("parentOwnerName", state.parentOwnerName)
         }
     }
 

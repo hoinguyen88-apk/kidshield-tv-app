@@ -65,6 +65,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.R
 import com.example.data.model.DeviceRole
 import com.example.data.model.GuardState
@@ -145,6 +146,7 @@ fun DashboardScreen(
                         onRequestGrantExtraHour = onRequestGrantExtraHour,
                         onTogglePause = onTogglePause
                     )
+                    DashboardVersionFooter(ownerName = guardState.parentOwnerName)
                 }
             }
         } else {
@@ -181,6 +183,7 @@ fun DashboardScreen(
                     onRequestGrantExtraHour = onRequestGrantExtraHour,
                     onTogglePause = onTogglePause
                 )
+                DashboardVersionFooter(ownerName = guardState.parentOwnerName)
                 Spacer(modifier = Modifier.height(8.dp))
             }
         }
@@ -792,6 +795,11 @@ private fun LockoutWarningCard(guardState: GuardState) {
                     )
                 }
                 Text(
+                    text = "Phụ huynh quản lý: ${guardState.parentOwnerName}",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = accent
+                )
+                Text(
                     text = when {
                         isCurfew -> stringResource(R.string.lock_curfew_subtitle)
                         isBreakCooldown -> "Mạng TV đã ngắt & khóa game offline. TV sẽ tự mở mạng lại cho phiên ${guardState.watchLimitMinutes}p mới sau ${formatMinutesSeconds(guardState.breakRemainingSeconds)}."
@@ -990,6 +998,37 @@ private fun ActionControlsCard(
                     style = MaterialTheme.typography.labelLarge
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun DashboardVersionFooter(ownerName: String) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("dashboard_version_badge"),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f),
+        tonalElevation = 1.dp
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "KidShield TV • Phiên bản v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = ownerName,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.primary
+            )
         }
     }
 }
