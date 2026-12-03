@@ -86,7 +86,7 @@ class KidShieldVpnService : VpnService() {
                 .setMtu(1500)
                 .addAddress("10.88.0.1", 32)
                 .addAddress("fd00:88::1", 128)
-                .addRoute("::", 0)
+                .addRoute("2000::", 3)
                 .addDnsServer("10.88.0.2")
                 .setBlocking(true)
 

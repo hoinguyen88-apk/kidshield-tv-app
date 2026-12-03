@@ -70,6 +70,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -137,6 +138,8 @@ fun PhoneRemoteScreen(
     var showManualIp by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
     var showConfirmResetPinNoLock by remember { mutableStateOf(false) }
+    var showQuickPairForPinDialog by remember { mutableStateOf(false) }
+    var pendingPinResetAfterPair by remember { mutableStateOf(false) }
 
     val deviceCredentialLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -206,6 +209,86 @@ fun PhoneRemoteScreen(
             dismissButton = {
                 TextButton(onClick = { showConfirmResetPinNoLock = false }) {
                     Text("Hủy")
+                }
+            }
+        )
+    }
+
+    LaunchedEffect(remoteState.connectedHost, remoteState.connectedPairToken, pendingPinResetAfterPair) {
+        if (pendingPinResetAfterPair &&
+            remoteState.connectedHost != null &&
+            remoteState.connectedPairToken.isNotBlank()
+        ) {
+            pendingPinResetAfterPair = false
+            showQuickPairForPinDialog = false
+            startResetPinWithPhoneAuth()
+        }
+    }
+
+    if (showQuickPairForPinDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showQuickPairForPinDialog = false
+                pendingPinResetAfterPair = false
+            },
+            title = { Text("Ghép nối để đặt mã PIN TV") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Để đặt hoặc đổi mã PIN 8 số cho TV từ điện thoại, hãy nhập mã ghép nối 6 số trên TV hoặc quét mã QR:",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    OutlinedTextField(
+                        value = remoteState.pairingCodeInput,
+                        onValueChange = onPairingCodeChange,
+                        label = { Text("Mã ghép nối 6 số trên TV") },
+                        placeholder = { Text("539204") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("quick_pair_pin_code_input")
+                    )
+                    if (remoteState.connectionError != null) {
+                        Text(
+                            text = remoteState.connectionError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            pendingPinResetAfterPair = true
+                            showQuickPairForPinDialog = false
+                            openQrScanner()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Quét mã QR trên màn hình TV")
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingPinResetAfterPair = true
+                        onConnectByPairingCode(remoteState.pairingCodeInput)
+                    },
+                    enabled = remoteState.pairingCodeInput.length == 6 && !remoteState.isConnecting
+                ) {
+                    Text(if (remoteState.isConnecting) "Đang ghép nối..." else "Ghép nối & Đặt PIN")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showQuickPairForPinDialog = false
+                        pendingPinResetAfterPair = false
+                    }
+                ) {
+                    Text("Đóng")
                 }
             }
         )
@@ -750,14 +833,30 @@ fun PhoneRemoteScreen(
                     }
                 }
 
-                if (isConnected) {
-                    val connectedStatus = liveStatus!!
-                    val hasPinChanges = connectedStatus.pinChangeCount > 0
-                    val lastChangeFormatted = if (connectedStatus.lastPinChangedAtMillis > 0L) {
+                // Always-visible TV PIN Change Report & Reset/Setup PIN Button
+                run {
+                    val pinChanges = liveStatus?.pinChangeCount ?: 0
+                    val hasPinChanges = isConnected && pinChanges > 0
+                    val lastChangeFormatted = if (isConnected && (liveStatus?.lastPinChangedAtMillis ?: 0L) > 0L) {
                         SimpleDateFormat("HH:mm dd/MM", Locale.getDefault())
-                            .format(Date(connectedStatus.lastPinChangedAtMillis))
+                            .format(Date(liveStatus!!.lastPinChangedAtMillis))
                     } else {
                         null
+                    }
+
+                    if (isConnected && !liveStatus!!.isPinConfigured) {
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = semantic.warningContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "TV chưa thiết lập mã PIN 8 số — Bấm nút bên dưới để tạo mã PIN ngay từ điện thoại.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = semantic.warning,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
                     }
 
                     Surface(
@@ -786,16 +885,22 @@ fun PhoneRemoteScreen(
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Báo cáo thay đổi mã PIN TV: ${connectedStatus.pinChangeCount} lần",
+                                    text = if (isConnected) {
+                                        "Báo cáo thay đổi mã PIN TV: $pinChanges lần"
+                                    } else {
+                                        "Báo cáo thay đổi mã PIN TV: Chờ kết nối TV"
+                                    },
                                     style = MaterialTheme.typography.labelLarge,
                                     color = if (hasPinChanges) semantic.warning else MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = if (lastChangeFormatted != null) {
-                                        val src = connectedStatus.lastPinChangedSource.ifBlank { "Trên TV" }
-                                        "Lần gần nhất: $lastChangeFormatted ($src)"
-                                    } else {
-                                        "Chưa có thay đổi PIN nào được ghi nhận"
+                                    text = when {
+                                        !isConnected -> "Ghép nối với TV để xem số lần và nguồn thay đổi mã PIN"
+                                        lastChangeFormatted != null -> {
+                                            val src = liveStatus!!.lastPinChangedSource.ifBlank { "Trên TV" }
+                                            "Lần gần nhất: $lastChangeFormatted ($src)"
+                                        }
+                                        else -> "Chưa có thay đổi PIN nào được ghi nhận"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -804,9 +909,16 @@ fun PhoneRemoteScreen(
                         }
                     }
 
+                    val hasValidPairToken = isConnected && remoteState.connectedPairToken.isNotBlank()
                     FilledTonalButton(
-                        onClick = startResetPinWithPhoneAuth,
-                        enabled = remoteState.connectedPairToken.isNotBlank() && !remoteState.isConnecting,
+                        onClick = {
+                            if (hasValidPairToken) {
+                                startResetPinWithPhoneAuth()
+                            } else {
+                                showQuickPairForPinDialog = true
+                            }
+                        },
+                        enabled = !remoteState.isConnecting,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(50.dp)
@@ -816,14 +928,17 @@ fun PhoneRemoteScreen(
                         Icon(Icons.Default.LockReset, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            if (remoteState.connectedPairToken.isNotBlank()) {
-                                "Đặt lại mã PIN 8 số cho TV"
-                            } else {
-                                "Ghép nối QR/6 số để đặt lại PIN TV"
+                            when {
+                                isConnected && !liveStatus!!.isPinConfigured -> "Tạo mã PIN 8 số cho TV"
+                                hasValidPairToken -> "Đặt lại mã PIN 8 số cho TV"
+                                else -> "Đặt lại mã PIN 8 số cho TV (Ghép QR/6 số)"
                             }
                         )
                     }
+                }
 
+                if (isConnected) {
+                    val connectedStatus = liveStatus!!
                     Text(
                         text = if (connectedStatus.isDeviceAdminActive) {
                             "Quyền tắt màn hình TV (Device Admin): Đã bật — bấm Tắt TV sẽ đưa màn hình vào chế độ ngủ ngay."
@@ -1251,7 +1366,10 @@ fun PhoneRemoteScreen(
                 showQrScanner = false
                 onQrScanned(rawText)
             },
-            onDismiss = { showQrScanner = false }
+            onDismiss = {
+                showQrScanner = false
+                pendingPinResetAfterPair = false
+            }
         )
     }
 }

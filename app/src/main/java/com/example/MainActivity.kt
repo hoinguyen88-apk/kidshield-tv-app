@@ -602,9 +602,11 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
             state = pinModalState,
             shuffledKeypadEnabled = guardState.shuffledKeypadEnabled,
             cooldownSeconds = guardState.pinCooldownRemainingSeconds,
+            isTvDevice = guardState.isTvDevice,
             onDigitPress = viewModel::onPinDigitPressed,
             onBackspace = viewModel::onPinBackspace,
             onClear = viewModel::onPinClear,
+            onRetrySubmit = viewModel::retryRemotePinSubmit,
             onDismiss = viewModel::dismissPinModal
         )
     }

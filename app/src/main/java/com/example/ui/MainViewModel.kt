@@ -59,7 +59,9 @@ data class PinModalState(
     val shuffledDigits: List<Int> = (0..9).toList(),
     val errorMessage: String? = null,
     val sessionNonce: String = "",
-    val isRemoteVerification: Boolean = false
+    val isRemoteVerification: Boolean = false,
+    val isSubmitting: Boolean = false,
+    val isKeypadShuffled: Boolean = true
 )
 
 data class PhoneRemoteUiState(
@@ -498,7 +500,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             PinStep.ENTER_CURRENT
         }
         val nonce = PinCryptoHelper.generateSessionNonce()
-        val digits = if (currentGuard.shuffledKeypadEnabled) {
+        val shouldShuffle = currentGuard.shuffledKeypadEnabled && currentGuard.isTvDevice && !isRemoteAction
+        val digits = if (shouldShuffle) {
             PinCryptoHelper.generateShuffledDigits()
         } else {
             listOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 0)
@@ -513,7 +516,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             shuffledDigits = digits,
             errorMessage = null,
             sessionNonce = nonce,
-            isRemoteVerification = isRemoteAction
+            isRemoteVerification = isRemoteAction,
+            isSubmitting = false,
+            isKeypadShuffled = shouldShuffle
         )
     }
 
@@ -521,9 +526,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _pinModalState.value = PinModalState(isVisible = false)
     }
 
+    fun retryRemotePinSubmit() {
+        val modal = _pinModalState.value
+        if (!modal.isVisible || modal.isSubmitting) return
+        if (modal.action == PinAction.REMOTE_RESET_PIN &&
+            modal.step == PinStep.CONFIRM_NEW &&
+            modal.enteredInput.length == PinCryptoHelper.PIN_LENGTH &&
+            modal.enteredInput == modal.pendingNewPin
+        ) {
+            handleCompletePin(modal.enteredInput)
+        }
+    }
+
     fun onPinDigitPressed(digit: Int) {
         val state = _pinModalState.value
-        if (!state.isVisible) return
+        if (!state.isVisible || state.isSubmitting) return
         if (!state.isRemoteVerification &&
             guardState.value.pinCooldownRemainingSeconds > 0 &&
             state.step == PinStep.ENTER_CURRENT
@@ -543,7 +560,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 enteredInput = nextInput,
                 maskedDigestPreview = digest,
                 shuffledDigits = if (nextInput.length < PinCryptoHelper.PIN_LENGTH) {
-                    nextKeypadDigits()
+                    nextKeypadDigits(it.isKeypadShuffled)
                 } else {
                     it.shuffledDigits
                 },
@@ -558,7 +575,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onPinBackspace() {
         val state = _pinModalState.value
-        if (!state.isVisible || state.enteredInput.isEmpty()) return
+        if (!state.isVisible || state.isSubmitting || state.enteredInput.isEmpty()) return
         if (!state.isRemoteVerification && guardState.value.isTvDevice) {
             val nowMs = System.nanoTime() / 1_000_000L
             if (nowMs - lastTvKeyAcceptedMs < TV_KEY_DEBOUNCE_MS) return
@@ -576,7 +593,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onPinClear() {
         val state = _pinModalState.value
-        if (!state.isVisible) return
+        if (!state.isVisible || state.isSubmitting) return
         _pinModalState.update {
             it.copy(
                 enteredInput = "",
@@ -603,9 +620,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             pendingNewPin = pin,
                             enteredInput = "",
                             maskedDigestPreview = PinCryptoHelper.computeMaskedVisualDigest("", nonce),
-                            shuffledDigits = nextKeypadDigits(),
+                            shuffledDigits = nextKeypadDigits(it.isKeypadShuffled),
                             errorMessage = null,
-                            sessionNonce = nonce
+                            sessionNonce = nonce,
+                            isSubmitting = false
                         )
                     }
                 }
@@ -621,6 +639,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 _statusBannerMessage.value = "Mất kết nối ghép đôi với TV"
                                 return@launch
                             }
+                            _pinModalState.update { it.copy(isSubmitting = true, errorMessage = null) }
                             when (
                                 val result = remoteClient.sendCommand(
                                     host = host,
@@ -638,16 +657,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     _statusBannerMessage.value = result.message
                                 }
                                 is RemoteCommandResult.Failure -> {
-                                    val nonce = PinCryptoHelper.generateSessionNonce()
                                     _pinModalState.update {
                                         it.copy(
-                                            step = PinStep.SETUP_NEW,
-                                            pendingNewPin = "",
-                                            enteredInput = "",
-                                            maskedDigestPreview = PinCryptoHelper.computeMaskedVisualDigest("", nonce),
-                                            shuffledDigits = nextKeypadDigits(),
-                                            errorMessage = result.message,
-                                            sessionNonce = nonce
+                                            isSubmitting = false,
+                                            errorMessage = result.message
                                         )
                                     }
                                 }
@@ -671,9 +684,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 pendingNewPin = "",
                                 enteredInput = "",
                                 maskedDigestPreview = PinCryptoHelper.computeMaskedVisualDigest("", nonce),
-                                shuffledDigits = nextKeypadDigits(),
+                                shuffledDigits = nextKeypadDigits(it.isKeypadShuffled),
                                 errorMessage = app.getString(R.string.pin_error_mismatch),
-                                sessionNonce = nonce
+                                sessionNonce = nonce,
+                                isSubmitting = false
                             )
                         }
                     }
@@ -690,7 +704,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         pendingNewPin = "",
                                         enteredInput = "",
                                         maskedDigestPreview = PinCryptoHelper.computeMaskedVisualDigest("", nonce),
-                                        shuffledDigits = nextKeypadDigits(),
+                                        shuffledDigits = nextKeypadDigits(it.isKeypadShuffled),
                                         errorMessage = null,
                                         sessionNonce = nonce
                                     )
@@ -707,7 +721,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 it.copy(
                                     enteredInput = "",
                                     maskedDigestPreview = PinCryptoHelper.computeMaskedVisualDigest("", nonce),
-                                    shuffledDigits = nextKeypadDigits(),
+                                    shuffledDigits = nextKeypadDigits(it.isKeypadShuffled),
                                     errorMessage = "${app.getString(R.string.pin_error_wrong)} (Còn ${result.remainingAttemptsBeforeCooldown} lần)",
                                     sessionNonce = nonce
                                 )
@@ -734,7 +748,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     step = PinStep.SETUP_NEW,
                                     enteredInput = "",
                                     maskedDigestPreview = PinCryptoHelper.computeMaskedVisualDigest("", nonce),
-                                    shuffledDigits = nextKeypadDigits(),
+                                    shuffledDigits = nextKeypadDigits(it.isKeypadShuffled),
                                     sessionNonce = nonce
                                 )
                             }
@@ -868,8 +882,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun nextKeypadDigits(): List<Int> {
-        return if (guardState.value.shuffledKeypadEnabled) {
+    private fun nextKeypadDigits(allowShuffle: Boolean = guardState.value.shuffledKeypadEnabled): List<Int> {
+        return if (allowShuffle) {
             PinCryptoHelper.generateShuffledDigits()
         } else {
             listOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 0)

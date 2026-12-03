@@ -33,6 +33,8 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -79,16 +81,21 @@ fun EncryptedPinDialog(
     state: PinModalState,
     shuffledKeypadEnabled: Boolean,
     cooldownSeconds: Int,
+    isTvDevice: Boolean = true,
     onDigitPress: (Int) -> Unit,
     onBackspace: () -> Unit,
     onClear: () -> Unit,
+    onRetrySubmit: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     if (!state.isVisible) return
 
     val semantic = LocalKidShieldColors.current
     val firstKeyFocusRequester = remember { FocusRequester() }
-    var stealthMode by remember(state.isVisible) { mutableStateOf(true) }
+    val showStealthToggle = isTvDevice && !state.isRemoteVerification
+    var stealthMode by remember(state.isVisible, showStealthToggle) {
+        mutableStateOf(showStealthToggle)
+    }
     val titleRes = when (state.step) {
         PinStep.SETUP_NEW -> R.string.pin_setup_title
         PinStep.CONFIRM_NEW -> R.string.pin_confirm_title
@@ -202,32 +209,34 @@ fun EncryptedPinDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = if (stealthMode) semantic.kidsSafeContainer else MaterialTheme.colorScheme.surfaceVariant,
-                            modifier = Modifier
-                                .height(48.dp)
-                                .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
-                                .clip(RoundedCornerShape(24.dp))
-                                .clickable { stealthMode = !stealthMode }
-                                .testTag("pin_stealth_toggle")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        if (showStealthToggle) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = if (stealthMode) semantic.kidsSafeContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
+                                    .clip(RoundedCornerShape(24.dp))
+                                    .clickable { stealthMode = !stealthMode }
+                                    .testTag("pin_stealth_toggle")
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.VisibilityOff,
-                                    contentDescription = "Chế độ kín đáo giảm lộ phím",
-                                    tint = if (stealthMode) semantic.kidsSafe else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = if (stealthMode) "Gạch chân 1s" else "Viền sáng",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                    color = if (stealthMode) semantic.kidsSafe else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.VisibilityOff,
+                                        contentDescription = "Chế độ kín đáo giảm lộ phím",
+                                        tint = if (stealthMode) semantic.kidsSafe else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = if (stealthMode) "Gạch chân 1s" else "Viền sáng",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = if (stealthMode) semantic.kidsSafe else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                         }
 
@@ -337,7 +346,7 @@ fun EncryptedPinDialog(
                     }
                 }
 
-                if (shuffledKeypadEnabled) {
+                if (shuffledKeypadEnabled && state.isKeypadShuffled) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -353,6 +362,24 @@ fun EncryptedPinDialog(
                             text = "Tự xáo trộn vị trí số sau mỗi lần bấm",
                             style = MaterialTheme.typography.labelSmall,
                             color = semantic.kidsSafe
+                        )
+                    }
+                }
+
+                if (state.isSubmitting) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Text(
+                            text = "Đang lưu mã PIN xuống Xiaomi TV...",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = semantic.family
                         )
                     }
                 }
@@ -377,11 +404,29 @@ fun EncryptedPinDialog(
                             textAlign = TextAlign.Center
                         )
                     }
+
+                    val canRetryRemoteSave = !state.isSubmitting &&
+                        state.action == PinAction.REMOTE_RESET_PIN &&
+                        state.step == PinStep.CONFIRM_NEW &&
+                        state.enteredInput.length == PinCryptoHelper.PIN_LENGTH &&
+                        state.enteredInput == state.pendingNewPin
+                    if (canRetryRemoteSave) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        FilledTonalButton(
+                            onClick = onRetrySubmit,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("pin_retry_remote_button")
+                        ) {
+                            Text("Thử gửi lại lên TV")
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(16.dp))
 
-                val keypadEnabled = !(effectiveCooldown > 0 && state.step == PinStep.ENTER_CURRENT)
+                val keypadEnabled = !state.isSubmitting &&
+                    !(effectiveCooldown > 0 && state.step == PinStep.ENTER_CURRENT)
                 val digits = state.shuffledDigits.ifEmpty { listOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 0) }
                 val rows = listOf(
                     digits.subList(0, 3),

@@ -97,17 +97,18 @@ class TvRemoteClient(private val context: Context) {
             }
         }
 
-        // 2. UDP LAN Broadcast Discovery (fast <200ms even if mDNS is filtered)
+        // 2. Gentle UDP LAN Broadcast Discovery (fast <200ms without flooding home router)
         val udpJob = launch(Dispatchers.IO) {
             try {
                 DatagramSocket().use { sock ->
                     sock.broadcast = true
-                    sock.soTimeout = 450
+                    sock.soTimeout = 600
                     val magicBytes = TvRemoteServer.DISCOVERY_MAGIC.toByteArray(Charsets.UTF_8)
                     val targets = buildBroadcastTargets()
 
-                    repeat(4) {
+                    repeat(2) { attempt ->
                         if (!isActive) return@repeat
+                        if (attempt > 0) delay(700L)
                         targets.forEach { targetAddr ->
                             runCatching {
                                 sock.send(
@@ -121,7 +122,7 @@ class TvRemoteClient(private val context: Context) {
                             }
                         }
 
-                        val deadline = System.currentTimeMillis() + 450L
+                        val deadline = System.currentTimeMillis() + 600L
                         val recvBuf = ByteArray(512)
                         while (isActive && System.currentTimeMillis() < deadline) {
                             val pkt = DatagramPacket(recvBuf, recvBuf.size)
@@ -152,39 +153,8 @@ class TvRemoteClient(private val context: Context) {
             }
         }
 
-        // 3. Fast Parallel /24 LAN Subnet Probe (guaranteed fallback if router blocks multicast/broadcast)
-        val subnetScanJob = launch(Dispatchers.IO) {
-            val localIp = TvRemoteServer.getLocalIpv4Address() ?: return@launch
-            val prefix = localIp.substringBeforeLast('.', "")
-            if (prefix.isEmpty()) return@launch
-            val semaphore = Semaphore(48)
-            coroutineScope {
-                (1..254).map { hostOctet ->
-                    async {
-                        val candidateIp = "$prefix.$hostOctet"
-                        if (candidateIp == localIp) return@async
-                        semaphore.withPermit {
-                            if (probePortOpen(candidateIp, TvRemoteServer.DEFAULT_PORT)) {
-                                fetchStatus(candidateIp, TvRemoteServer.DEFAULT_PORT).onSuccess { status ->
-                                    addOrUpdateDevice(
-                                        DiscoveredTvDevice(
-                                            serviceName = status.deviceName,
-                                            host = candidateIp,
-                                            port = TvRemoteServer.DEFAULT_PORT,
-                                            deviceLabel = status.deviceName
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }.awaitAll()
-            }
-        }
-
         awaitClose {
             udpJob.cancel()
-            subnetScanJob.cancel()
             if (manager != null) {
                 runCatching { manager.stopServiceDiscovery(discoveryListener) }
             }
@@ -312,11 +282,11 @@ class TvRemoteClient(private val context: Context) {
         } catch (_: Exception) {
         }
 
-        // 2. Parallel /24 LAN fallback probing /api/pair directly
+        // 2. Throttled /24 LAN fallback probing /api/pair gently (max 8 sockets so router won't throttle)
         val localIp = TvRemoteServer.getLocalIpv4Address()
         val prefix = localIp?.substringBeforeLast('.', "").orEmpty()
         if (prefix.isNotEmpty()) {
-            val semaphore = Semaphore(48)
+            val semaphore = Semaphore(8)
             var matchedStatus: RemoteTvStatus? = null
             coroutineScope {
                 (1..254).map { octet ->
@@ -427,8 +397,8 @@ class TvRemoteClient(private val context: Context) {
                 requestMethod = "POST"
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                connectTimeout = 3000
-                readTimeout = 3000
+                connectTimeout = 5000
+                readTimeout = 10000
             }
             try {
                 val payload = JSONObject().apply {
