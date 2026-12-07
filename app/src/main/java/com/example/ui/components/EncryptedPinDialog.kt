@@ -45,8 +45,10 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -94,7 +96,7 @@ fun EncryptedPinDialog(
     val firstKeyFocusRequester = remember { FocusRequester() }
     val showStealthToggle = isTvDevice && !state.isRemoteVerification
     var stealthMode by remember(state.isVisible, showStealthToggle) {
-        mutableStateOf(showStealthToggle)
+        mutableStateOf(false)
     }
     val titleRes = when (state.step) {
         PinStep.SETUP_NEW -> R.string.pin_setup_title
@@ -444,18 +446,20 @@ fun EncryptedPinDialog(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             rowDigits.forEachIndexed { colIdx, digit ->
-                                val mod = if (rowIdx == 0 && colIdx == 0) {
-                                    Modifier.focusRequester(firstKeyFocusRequester)
-                                } else {
-                                    Modifier
+                                key(rowIdx, colIdx) {
+                                    val mod = if (rowIdx == 0 && colIdx == 0) {
+                                        Modifier.focusRequester(firstKeyFocusRequester)
+                                    } else {
+                                        Modifier
+                                    }
+                                    PinDigitButton(
+                                        digit = digit,
+                                        enabled = keypadEnabled,
+                                        stealthMode = stealthMode,
+                                        onClick = { onDigitPress(digit) },
+                                        modifier = mod
+                                    )
                                 }
-                                PinDigitButton(
-                                    digit = digit,
-                                    enabled = keypadEnabled,
-                                    stealthMode = stealthMode,
-                                    onClick = { onDigitPress(digit) },
-                                    modifier = mod
-                                )
                             }
                         }
                     }
@@ -533,8 +537,9 @@ private fun PinDigitButton(
     var isFocused by remember { mutableStateOf(false) }
     var showBriefUnderline by remember { mutableStateOf(false) }
     val interactionSource = remember { MutableInteractionSource() }
+    val currentOnClick by rememberUpdatedState(onClick)
 
-    LaunchedEffect(isFocused, stealthMode) {
+    LaunchedEffect(isFocused, stealthMode, digit) {
         if (stealthMode && isFocused) {
             showBriefUnderline = true
             delay(1000L)
@@ -580,10 +585,10 @@ private fun PinDigitButton(
                         enabled = enabled,
                         interactionSource = interactionSource,
                         indication = null,
-                        onClick = onClick
+                        onClick = { currentOnClick() }
                     )
                 } else {
-                    mod.clickable(enabled = enabled, onClick = onClick)
+                    mod.clickable(enabled = enabled, onClick = { currentOnClick() })
                 }
             }
             .testTag("pin_key_$digit"),

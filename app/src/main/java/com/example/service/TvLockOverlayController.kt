@@ -30,6 +30,9 @@ class TvLockOverlayController(private val context: Context) {
 
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
     private var rootView: View? = null
+    private var layoutParams: WindowManager.LayoutParams? = null
+    private var currentKeepScreenOn: Boolean? = null
+    private var brandTagView: TextView? = null
     private var titleView: TextView? = null
     private var ownerView: TextView? = null
     private var subtitleView: TextView? = null
@@ -42,9 +45,17 @@ class TvLockOverlayController(private val context: Context) {
             return
         }
 
+        val wantKeepScreenOn = !state.isTvStandbyBlackout
         if (rootView == null) {
-            showInternal(state)
+            showInternal(state, wantKeepScreenOn)
         } else {
+            if (currentKeepScreenOn != wantKeepScreenOn) {
+                layoutParams?.let { params ->
+                    params.flags = buildWindowFlags(wantKeepScreenOn)
+                    runCatching { windowManager?.updateViewLayout(rootView, params) }
+                    currentKeepScreenOn = wantKeepScreenOn
+                }
+            }
             updateContent(state)
         }
     }
@@ -53,6 +64,9 @@ class TvLockOverlayController(private val context: Context) {
         val view = rootView ?: return
         runCatching { windowManager?.removeViewImmediate(view) }
         rootView = null
+        layoutParams = null
+        currentKeepScreenOn = null
+        brandTagView = null
         titleView = null
         ownerView = null
         subtitleView = null
@@ -60,7 +74,15 @@ class TvLockOverlayController(private val context: Context) {
         unlockButton = null
     }
 
-    private fun showInternal(state: GuardState) {
+    private fun buildWindowFlags(keepScreenOn: Boolean): Int {
+        var flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        if (keepScreenOn) {
+            flags = flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        }
+        return flags
+    }
+
+    private fun showInternal(state: GuardState, keepScreenOn: Boolean) {
         val wm = windowManager ?: return
         val container = object : FrameLayout(context) {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -239,8 +261,7 @@ class TvLockOverlayController(private val context: Context) {
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             windowType,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+            buildWindowFlags(keepScreenOn),
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.CENTER
@@ -253,6 +274,9 @@ class TvLockOverlayController(private val context: Context) {
 
         if (added) {
             rootView = container
+            layoutParams = params
+            currentKeepScreenOn = keepScreenOn
+            brandTagView = brandTag
             titleView = title
             ownerView = owner
             subtitleView = subtitle
@@ -264,11 +288,16 @@ class TvLockOverlayController(private val context: Context) {
     }
 
     private fun updateContent(state: GuardState) {
+        brandTagView?.text = if (state.isTvStandbyBlackout) {
+            "KIDSHIELD TV v${BuildConfig.VERSION_NAME} • PHỤ HUYNH ĐÃ TẮT TV TỪ XA"
+        } else {
+            "KIDSHIELD TV v${BuildConfig.VERSION_NAME} • ĐANG KHÓA BẢO VỆ"
+        }
         val (titleText, subtitleText, badgeText) = when {
             state.isTvStandbyBlackout -> Triple(
                 "TV đã được Phụ huynh tắt từ xa",
-                "Mạng TV đã ngắt, âm thanh đã tắt và khóa toàn bộ ứng dụng/game.",
-                "Mở lại từ điện thoại hoặc bấm bên dưới để nhập PIN"
+                "Mạng TV đã ngắt, âm thanh đã tắt và toàn bộ ứng dụng/trò chơi đang bị khóa như khi hết giờ xem.",
+                "Chờ Phụ huynh mở lại từ điện thoại hoặc bấm bên dưới để nhập PIN 8 số"
             )
             state.lockReason == LockReason.BEDTIME_CURFEW -> Triple(
                 "Đã đến 21:00 – Giờ đi ngủ!",

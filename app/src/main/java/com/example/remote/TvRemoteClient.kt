@@ -321,7 +321,11 @@ class TvRemoteClient(private val context: Context) {
                 if (code !in 200..299) {
                     throw IllegalStateException("TV trả về lỗi HTTP $code")
                 }
-                parseStatusJson(JSONObject(body), host, port)
+                val json = JSONObject(body)
+                if (json.optString("app") != "KidShieldTV") {
+                    throw IllegalStateException("Thiết bị tại $host:$port không phải KidShield TV")
+                }
+                parseStatusJson(json, host, port)
             } finally {
                 conn.disconnect()
             }

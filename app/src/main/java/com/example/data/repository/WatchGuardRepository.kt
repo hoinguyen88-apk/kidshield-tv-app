@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.VpnService
 import android.os.PowerManager
 import com.example.data.local.GuardPreferences
+import com.example.data.local.SecurityVaultDao
+import com.example.data.local.SecurityVaultEntity
 import com.example.data.local.WatchDao
 import com.example.data.local.WatchSessionEntity
 import com.example.data.model.DailyUsagePoint
@@ -38,7 +40,8 @@ import kotlinx.coroutines.sync.withLock
 class WatchGuardRepository(
     private val context: Context,
     private val prefs: GuardPreferences,
-    private val watchDao: WatchDao
+    private val watchDao: WatchDao,
+    private val securityVaultDao: SecurityVaultDao? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
@@ -53,6 +56,8 @@ class WatchGuardRepository(
     private var activeSessionMode: WatchMode? = null
     private var activeSessionDurationSeconds: Int = 0
     private var isParentUnlockedInApp: Boolean = false
+    private var cachedKidsRemainingSeconds: Int = prefs.kidsRemainingSeconds
+    private var ticksSinceLastRemainingFlush: Int = 0
 
     private val _guardState = MutableStateFlow(buildInitialGuardState())
     val guardState: StateFlow<GuardState> = _guardState.asStateFlow()
@@ -132,7 +137,7 @@ class WatchGuardRepository(
             val isCurfew = isCurfewHour(hour)
 
             val mode = prefs.activeMode
-            var remaining = prefs.kidsRemainingSeconds
+            var remaining = cachedKidsRemainingSeconds
             var lockedOut = prefs.isKidsLockedOut
             var reason = prefs.lockReason
             var paused = prefs.isTimerPaused
@@ -182,20 +187,26 @@ class WatchGuardRepository(
                             BreakUnlockAlarmScheduler.scheduleBreakEnd(context, breakUnlockAt)
                         }
                         if (nowMillis >= breakUnlockAt) {
-                            // 1h cooldown completed -> automatically restore network & start fresh default Kids session!
+                            // 1h cooldown completed -> reset quota; only restore network if parent didn't remotely power off TV
                             lockedOut = false
                             reason = LockReason.NONE
-                            paused = false
                             breakUnlockAt = 0L
                             remaining = prefs.watchLimitSeconds
+                            cachedKidsRemainingSeconds = remaining
+                            ticksSinceLastRemainingFlush = 0
                             prefs.activeMode = WatchMode.KIDS
                             prefs.isKidsLockedOut = false
                             prefs.lockReason = LockReason.NONE
-                            prefs.isTimerPaused = false
                             prefs.breakUnlockAtMillis = 0L
                             prefs.kidsRemainingSeconds = remaining
-                            prefs.isTvStandbyBlackout = false
-                            onExitedLockoutEffectsLocked()
+                            if (prefs.isTvStandbyBlackout) {
+                                paused = true
+                                prefs.isTimerPaused = true
+                            } else {
+                                paused = false
+                                prefs.isTimerPaused = false
+                                onExitedLockoutEffectsLocked()
+                            }
                         }
                     }
 
@@ -213,7 +224,12 @@ class WatchGuardRepository(
                             onEnteredLockoutEffectsLocked(alarmUnlockAtMillis = breakUnlockAt)
                         } else if (!paused && isDisplayInteractive()) {
                             remaining -= 1
-                            prefs.kidsRemainingSeconds = remaining
+                            cachedKidsRemainingSeconds = remaining
+                            ticksSinceLastRemainingFlush += 1
+                            if (ticksSinceLastRemainingFlush >= 15 || remaining <= 0) {
+                                prefs.kidsRemainingSeconds = remaining
+                                ticksSinceLastRemainingFlush = 0
+                            }
                             ensureAndIncrementSessionLocked(WatchMode.KIDS, nowMillis)
                             if (remaining <= 0) {
                                 lockedOut = true
@@ -222,10 +238,15 @@ class WatchGuardRepository(
                                 prefs.isKidsLockedOut = true
                                 prefs.lockReason = LockReason.ONE_HOUR_LIMIT
                                 prefs.breakUnlockAtMillis = breakUnlockAt
+                                prefs.kidsRemainingSeconds = 0
                                 closeActiveSessionLocked("LIMIT_1H", nowMillis)
                                 onEnteredLockoutEffectsLocked(alarmUnlockAtMillis = breakUnlockAt)
                             }
                         } else if (paused) {
+                            if (ticksSinceLastRemainingFlush > 0) {
+                                prefs.kidsRemainingSeconds = remaining
+                                ticksSinceLastRemainingFlush = 0
+                            }
                             closeActiveSessionLocked("PAUSED", nowMillis)
                         }
                     }
@@ -257,6 +278,10 @@ class WatchGuardRepository(
     private suspend fun restoreOrEvaluateStateLocked(isBoot: Boolean) {
         val nowMillis = System.currentTimeMillis()
         val cal = Calendar.getInstance().apply { timeInMillis = nowMillis }
+
+        syncSecurityVaultLocked()
+        cachedKidsRemainingSeconds = prefs.kidsRemainingSeconds
+        ticksSinceLastRemainingFlush = 0
 
         watchDao.closeStaleActiveSessions(
             reason = if (isBoot) "BOOT_LOCKED" else "PAUSED",
@@ -290,8 +315,11 @@ class WatchGuardRepository(
         }
 
         if (isBoot) {
-            prefs.isTvStandbyBlackout = false
-            if (prefs.lockToKidsOnBoot) {
+            if (prefs.isTvStandbyBlackout) {
+                prefs.activeMode = WatchMode.KIDS
+                prefs.isTimerPaused = true
+                isParentUnlockedInApp = false
+            } else if (prefs.lockToKidsOnBoot) {
                 prefs.activeMode = WatchMode.KIDS
                 isParentUnlockedInApp = false
             }
@@ -338,18 +366,23 @@ class WatchGuardRepository(
 
                 if (remaining <= 0 || (lockedOut && reason == LockReason.ONE_HOUR_LIMIT)) {
                     if (breakUnlockAt > 0L && nowMillis >= breakUnlockAt) {
-                        // Cooldown already finished while device was off/restarting -> auto-unlock in default Kids Mode!
+                        // Cooldown already finished while device was off/restarting -> restore unless remotely powered off
                         lockedOut = false
                         reason = LockReason.NONE
                         breakUnlockAt = 0L
                         remaining = prefs.watchLimitSeconds
+                        cachedKidsRemainingSeconds = remaining
                         prefs.activeMode = WatchMode.KIDS
                         prefs.isKidsLockedOut = false
                         prefs.lockReason = LockReason.NONE
                         prefs.breakUnlockAtMillis = 0L
                         prefs.kidsRemainingSeconds = remaining
-                        TvPowerController.restoreAudioAfterLockout(context, prefs)
-                        BreakUnlockAlarmScheduler.cancel(context)
+                        if (prefs.isTvStandbyBlackout) {
+                            prefs.isTimerPaused = true
+                        } else {
+                            TvPowerController.restoreAudioAfterLockout(context, prefs)
+                            BreakUnlockAlarmScheduler.cancel(context)
+                        }
                     } else {
                         if (breakUnlockAt <= 0L) {
                             breakUnlockAt = nowMillis + prefs.breakDurationSeconds * 1000L
@@ -409,16 +442,19 @@ class WatchGuardRepository(
         if (!PinCryptoHelper.isValidPinFormat(pin)) return@withLock false
         val wasConfigured = prefs.isPinConfigured
         val (hash, salt) = PinCryptoHelper.hashPin(pin)
-        prefs.pinHashBase64 = hash
-        prefs.pinSaltBase64 = salt
+        val nextCount = if (wasConfigured) prefs.pinChangeCount + 1 else prefs.pinChangeCount
+        val now = System.currentTimeMillis()
+        prefs.savePinCredentialsAtomic(
+            hashBase64 = hash,
+            saltBase64 = salt,
+            changeCount = nextCount,
+            changedAtMillis = now,
+            source = source
+        )
         prefs.failedPinAttempts = 0
         prefs.pinCooldownUntilMillis = 0L
-        if (wasConfigured) {
-            prefs.pinChangeCount = prefs.pinChangeCount + 1
-        }
-        prefs.lastPinChangedAtMillis = System.currentTimeMillis()
-        prefs.lastPinChangedSource = source
         isParentUnlockedInApp = true
+        persistSecurityVaultToRoomLocked()
         refreshSnapshotLocked()
         true
     }
@@ -502,6 +538,7 @@ class WatchGuardRepository(
         isParentUnlockedInApp = false
         if (resetIfLocked && (prefs.isKidsLockedOut || prefs.kidsRemainingSeconds <= 0)) {
             prefs.kidsRemainingSeconds = prefs.watchLimitSeconds
+            cachedKidsRemainingSeconds = prefs.watchLimitSeconds
             prefs.isKidsLockedOut = false
             prefs.lockReason = LockReason.NONE
             prefs.breakUnlockAtMillis = 0L
@@ -518,6 +555,7 @@ class WatchGuardRepository(
         closeActiveSessionLocked("GRANTED_NEW_SESSION", now)
         prefs.activeMode = WatchMode.KIDS
         prefs.kidsRemainingSeconds = prefs.watchLimitSeconds
+        cachedKidsRemainingSeconds = prefs.watchLimitSeconds
         prefs.isKidsLockedOut = false
         prefs.lockReason = LockReason.NONE
         prefs.breakUnlockAtMillis = 0L
@@ -540,6 +578,7 @@ class WatchGuardRepository(
         TvPowerController.muteForLockout(context, prefs)
         val hwSleep = TvPowerController.turnOffTvOrStandby(context)
         refreshSnapshotLocked()
+        WatchGuardForegroundService.bringLockoutToFront(context)
         syncTvEnforcementImmediatelyLocked()
         hwSleep
     }
@@ -550,6 +589,7 @@ class WatchGuardRepository(
         prefs.isTimerPaused = false
         if (prefs.isKidsLockedOut || prefs.kidsRemainingSeconds <= 0) {
             prefs.kidsRemainingSeconds = prefs.watchLimitSeconds
+            cachedKidsRemainingSeconds = prefs.watchLimitSeconds
             prefs.isKidsLockedOut = false
             prefs.lockReason = LockReason.NONE
             prefs.breakUnlockAtMillis = 0L
@@ -589,7 +629,9 @@ class WatchGuardRepository(
         prefs.watchLimitMinutes = watchMinutes
         prefs.breakDurationMinutes = breakMinutes
         if (!prefs.isKidsLockedOut) {
-            prefs.kidsRemainingSeconds = minOf(prefs.kidsRemainingSeconds, prefs.watchLimitSeconds)
+            val clamped = minOf(cachedKidsRemainingSeconds, prefs.watchLimitSeconds)
+            cachedKidsRemainingSeconds = clamped
+            prefs.kidsRemainingSeconds = clamped
         }
         refreshSnapshotLocked()
     }
@@ -621,20 +663,28 @@ class WatchGuardRepository(
 
     suspend fun setParentOwnerName(name: String) = mutex.withLock {
         prefs.parentOwnerName = name
+        persistSecurityVaultToRoomLocked()
         refreshSnapshotLocked()
     }
 
     fun saveLastRemoteTv(host: String, port: Int, pairToken: String = "") {
-        prefs.lastRemoteTvHost = host
-        prefs.lastRemoteTvPort = port
-        if (pairToken.isNotBlank()) {
-            prefs.lastRemotePairToken = pairToken
-        }
+        prefs.saveLastRemoteConnection(host, port, pairToken)
         _guardState.value = _guardState.value.copy(
             lastRemoteTvHost = host.trim(),
             lastRemoteTvPort = port,
-            lastRemotePairToken = if (pairToken.isNotBlank()) pairToken else prefs.lastRemotePairToken
+            lastRemotePairToken = if (pairToken.isNotBlank()) pairToken.trim() else prefs.lastRemotePairToken
         )
+        scope.launch {
+            mutex.withLock { persistSecurityVaultToRoomLocked() }
+        }
+    }
+
+    fun clearLastRemotePairToken() {
+        prefs.lastRemotePairToken = ""
+        _guardState.value = _guardState.value.copy(lastRemotePairToken = "")
+        scope.launch {
+            mutex.withLock { persistSecurityVaultToRoomLocked() }
+        }
     }
 
     fun getPairingCode(): String = prefs.pairingCode
@@ -648,7 +698,61 @@ class WatchGuardRepository(
 
     suspend fun regeneratePairingCode() = mutex.withLock {
         prefs.regeneratePairingCode()
+        persistSecurityVaultToRoomLocked()
         refreshSnapshotLocked()
+    }
+
+    private suspend fun syncSecurityVaultLocked() {
+        val dao = securityVaultDao ?: return
+        val vault = runCatching { dao.getVault() }.getOrNull()
+        if (vault != null) {
+            if (!prefs.isPinConfigured && !vault.pinHashBase64.isNullOrBlank() && !vault.pinSaltBase64.isNullOrBlank()) {
+                prefs.savePinCredentialsAtomic(
+                    hashBase64 = vault.pinHashBase64,
+                    saltBase64 = vault.pinSaltBase64,
+                    changeCount = vault.pinChangeCount,
+                    changedAtMillis = vault.lastPinChangedAtMillis,
+                    source = vault.lastPinChangedSource
+                )
+            }
+            if (prefs.lastRemotePairToken.isBlank() && vault.lastRemotePairToken.isNotBlank()) {
+                prefs.saveLastRemoteConnection(
+                    host = prefs.lastRemoteTvHost.ifBlank { vault.lastRemoteTvHost },
+                    port = if (prefs.lastRemoteTvHost.isNotBlank()) prefs.lastRemoteTvPort else vault.lastRemoteTvPort,
+                    pairToken = vault.lastRemotePairToken
+                )
+            }
+            if (vault.tvPairToken.isNotBlank() && prefs.tvPairToken != vault.tvPairToken && !prefs.isPinConfigured) {
+                prefs.tvPairToken = vault.tvPairToken
+                if (vault.pairingCode.length == 6) {
+                    prefs.pairingCode = vault.pairingCode
+                }
+            }
+        }
+        persistSecurityVaultToRoomLocked()
+    }
+
+    private suspend fun persistSecurityVaultToRoomLocked() {
+        val dao = securityVaultDao ?: return
+        runCatching {
+            dao.upsertVault(
+                SecurityVaultEntity(
+                    id = 1,
+                    pinHashBase64 = prefs.pinHashBase64,
+                    pinSaltBase64 = prefs.pinSaltBase64,
+                    pinChangeCount = prefs.pinChangeCount,
+                    lastPinChangedAtMillis = prefs.lastPinChangedAtMillis,
+                    lastPinChangedSource = prefs.lastPinChangedSource,
+                    pairingCode = prefs.pairingCode,
+                    tvPairToken = prefs.tvPairToken,
+                    lastRemoteTvHost = prefs.lastRemoteTvHost,
+                    lastRemoteTvPort = prefs.lastRemoteTvPort,
+                    lastRemotePairToken = prefs.lastRemotePairToken,
+                    parentOwnerName = prefs.parentOwnerName,
+                    updatedAtMillis = System.currentTimeMillis()
+                )
+            )
+        }
     }
 
     suspend fun lockParentPanel() = mutex.withLock {

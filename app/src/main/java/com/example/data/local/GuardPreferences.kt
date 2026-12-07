@@ -6,26 +6,53 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
+import android.os.UserManager
 import com.example.data.model.DeviceRole
 import com.example.data.model.LockReason
 import com.example.data.model.WatchMode
+import java.io.File
 import java.security.SecureRandom
+import org.json.JSONObject
 
 class GuardPreferences @JvmOverloads constructor(
     context: Context,
     forceTvDeviceForTest: Boolean? = null
 ) {
 
+    private val appContext: Context = context.applicationContext ?: context
+
+    private val isUserUnlocked: Boolean
+        get() {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return true
+            val um = appContext.getSystemService(UserManager::class.java) ?: return true
+            return runCatching { um.isUserUnlocked }.getOrDefault(true)
+        }
+
     private val storageContext: Context = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-        val deviceCtx = context.createDeviceProtectedStorageContext()
-        runCatching { deviceCtx.moveSharedPreferencesFrom(context, PREFS_NAME) }
-        deviceCtx
+        appContext.createDeviceProtectedStorageContext()
     } else {
-        context.applicationContext
+        appContext
     }
 
-    private val prefs: SharedPreferences =
+    // Volatile / high-frequency runtime flags (timer ticks, active lockout, cooldown)
+    private val runtimePrefs: SharedPreferences =
         storageContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    // Rarely-changed security & pairing preferences (never rewritten during 1-second ticks)
+    private val securityPrefs: SharedPreferences =
+        storageContext.getSharedPreferences(SECURITY_PREFS_NAME, Context.MODE_PRIVATE)
+
+    init {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isUserUnlocked) {
+            if (!securityPrefs.getBoolean(KEY_CE_MIGRATED, false)) {
+                runCatching { storageContext.moveSharedPreferencesFrom(appContext, PREFS_NAME) }
+                runCatching { storageContext.moveSharedPreferencesFrom(appContext, SECURITY_PREFS_NAME) }
+                securityPrefs.edit().putBoolean(KEY_CE_MIGRATED, true).commit()
+            }
+        }
+        migrateLegacySecurityKeysFromRuntimePrefs()
+        restoreSecurityPrefsFromAtomicBackupIfMissing()
+    }
 
     val isTvDevice: Boolean = forceTvDeviceForTest ?: detectTvDevice(storageContext)
 
@@ -36,27 +63,29 @@ class GuardPreferences @JvmOverloads constructor(
         }
         set(value) {
             val effective = if (isTvDevice) value else DeviceRole.PARENT_REMOTE
-            prefs.edit().putString(KEY_DEVICE_ROLE, effective.name).commit()
+            runtimePrefs.edit().putString(KEY_DEVICE_ROLE, effective.name).commit()
         }
 
     var activeMode: WatchMode
         get() = runCatching {
-            WatchMode.valueOf(prefs.getString(KEY_ACTIVE_MODE, WatchMode.KIDS.name) ?: WatchMode.KIDS.name)
+            WatchMode.valueOf(runtimePrefs.getString(KEY_ACTIVE_MODE, WatchMode.KIDS.name) ?: WatchMode.KIDS.name)
         }.getOrDefault(WatchMode.KIDS)
         set(value) {
-            prefs.edit().putString(KEY_ACTIVE_MODE, value.name).commit()
+            runtimePrefs.edit().putString(KEY_ACTIVE_MODE, value.name).commit()
         }
 
     var watchLimitMinutes: Int
-        get() = prefs.getInt(KEY_WATCH_LIMIT_MINUTES, DEFAULT_WATCH_MINUTES).coerceIn(1, 240)
+        get() = securityPrefs.getInt(KEY_WATCH_LIMIT_MINUTES, DEFAULT_WATCH_MINUTES).coerceIn(1, 240)
         set(value) {
-            prefs.edit().putInt(KEY_WATCH_LIMIT_MINUTES, value.coerceIn(1, 240)).commit()
+            securityPrefs.edit().putInt(KEY_WATCH_LIMIT_MINUTES, value.coerceIn(1, 240)).commit()
+            writeAtomicBackupSnapshot()
         }
 
     var breakDurationMinutes: Int
-        get() = prefs.getInt(KEY_BREAK_DURATION_MINUTES, DEFAULT_BREAK_MINUTES).coerceIn(1, 240)
+        get() = securityPrefs.getInt(KEY_BREAK_DURATION_MINUTES, DEFAULT_BREAK_MINUTES).coerceIn(1, 240)
         set(value) {
-            prefs.edit().putInt(KEY_BREAK_DURATION_MINUTES, value.coerceIn(1, 240)).commit()
+            securityPrefs.edit().putInt(KEY_BREAK_DURATION_MINUTES, value.coerceIn(1, 240)).commit()
+            writeAtomicBackupSnapshot()
         }
 
     val watchLimitSeconds: Int
@@ -66,194 +95,413 @@ class GuardPreferences @JvmOverloads constructor(
         get() = breakDurationMinutes * 60
 
     var kidsRemainingSeconds: Int
-        get() = prefs.getInt(KEY_KIDS_REMAINING_SECONDS, watchLimitSeconds)
+        get() = runtimePrefs.getInt(KEY_KIDS_REMAINING_SECONDS, watchLimitSeconds)
         set(value) {
-            prefs.edit().putInt(KEY_KIDS_REMAINING_SECONDS, value.coerceAtLeast(0)).commit()
+            runtimePrefs.edit().putInt(KEY_KIDS_REMAINING_SECONDS, value.coerceAtLeast(0)).commit()
         }
 
     var isKidsLockedOut: Boolean
-        get() = prefs.getBoolean(KEY_IS_KIDS_LOCKED_OUT, false)
+        get() = runtimePrefs.getBoolean(KEY_IS_KIDS_LOCKED_OUT, false)
         set(value) {
-            prefs.edit().putBoolean(KEY_IS_KIDS_LOCKED_OUT, value).commit()
+            runtimePrefs.edit().putBoolean(KEY_IS_KIDS_LOCKED_OUT, value).commit()
         }
 
     var breakUnlockAtMillis: Long
-        get() = prefs.getLong(KEY_BREAK_UNLOCK_AT_MILLIS, 0L)
+        get() = runtimePrefs.getLong(KEY_BREAK_UNLOCK_AT_MILLIS, 0L)
         set(value) {
-            prefs.edit().putLong(KEY_BREAK_UNLOCK_AT_MILLIS, value.coerceAtLeast(0L)).commit()
+            runtimePrefs.edit().putLong(KEY_BREAK_UNLOCK_AT_MILLIS, value.coerceAtLeast(0L)).commit()
         }
 
     var lockReason: LockReason
         get() = runCatching {
-            LockReason.valueOf(prefs.getString(KEY_LOCK_REASON, LockReason.NONE.name) ?: LockReason.NONE.name)
+            LockReason.valueOf(runtimePrefs.getString(KEY_LOCK_REASON, LockReason.NONE.name) ?: LockReason.NONE.name)
         }.getOrDefault(LockReason.NONE)
         set(value) {
-            prefs.edit().putString(KEY_LOCK_REASON, value.name).commit()
+            runtimePrefs.edit().putString(KEY_LOCK_REASON, value.name).commit()
         }
 
     var isTimerPaused: Boolean
-        get() = prefs.getBoolean(KEY_IS_TIMER_PAUSED, false)
+        get() = runtimePrefs.getBoolean(KEY_IS_TIMER_PAUSED, false)
         set(value) {
-            prefs.edit().putBoolean(KEY_IS_TIMER_PAUSED, value).commit()
+            runtimePrefs.edit().putBoolean(KEY_IS_TIMER_PAUSED, value).commit()
         }
 
     var shuffledKeypadEnabled: Boolean
-        get() = prefs.getBoolean(KEY_SHUFFLED_KEYPAD, true)
+        get() = securityPrefs.getBoolean(KEY_SHUFFLED_KEYPAD, true)
         set(value) {
-            prefs.edit().putBoolean(KEY_SHUFFLED_KEYPAD, value).commit()
+            securityPrefs.edit().putBoolean(KEY_SHUFFLED_KEYPAD, value).commit()
         }
 
     var lockToKidsOnBoot: Boolean
-        get() = prefs.getBoolean(KEY_LOCK_TO_KIDS_ON_BOOT, true)
+        get() = securityPrefs.getBoolean(KEY_LOCK_TO_KIDS_ON_BOOT, true)
         set(value) {
-            prefs.edit().putBoolean(KEY_LOCK_TO_KIDS_ON_BOOT, value).commit()
+            securityPrefs.edit().putBoolean(KEY_LOCK_TO_KIDS_ON_BOOT, value).commit()
         }
 
     var autoSleepOnLockout: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_SLEEP_ON_LOCKOUT, false)
+        get() = securityPrefs.getBoolean(KEY_AUTO_SLEEP_ON_LOCKOUT, false)
         set(value) {
-            prefs.edit().putBoolean(KEY_AUTO_SLEEP_ON_LOCKOUT, value).commit()
+            securityPrefs.edit().putBoolean(KEY_AUTO_SLEEP_ON_LOCKOUT, value).commit()
         }
 
     var requirePinForPairedPhone: Boolean
-        get() = prefs.getBoolean(KEY_REQUIRE_PIN_FOR_PAIRED_PHONE, false)
+        get() = securityPrefs.getBoolean(KEY_REQUIRE_PIN_FOR_PAIRED_PHONE, false)
         set(value) {
-            prefs.edit().putBoolean(KEY_REQUIRE_PIN_FOR_PAIRED_PHONE, value).commit()
+            securityPrefs.edit().putBoolean(KEY_REQUIRE_PIN_FOR_PAIRED_PHONE, value).commit()
         }
 
     var pinHashBase64: String?
-        get() = prefs.getString(KEY_PIN_HASH, null)
+        get() = securityPrefs.getString(KEY_PIN_HASH, null)
         set(value) {
-            prefs.edit().putString(KEY_PIN_HASH, value).commit()
+            securityPrefs.edit().putString(KEY_PIN_HASH, value).commit()
+            writeAtomicBackupSnapshot()
         }
 
     var pinSaltBase64: String?
-        get() = prefs.getString(KEY_PIN_SALT, null)
+        get() = securityPrefs.getString(KEY_PIN_SALT, null)
         set(value) {
-            prefs.edit().putString(KEY_PIN_SALT, value).commit()
+            securityPrefs.edit().putString(KEY_PIN_SALT, value).commit()
+            writeAtomicBackupSnapshot()
         }
 
     val isPinConfigured: Boolean
         get() = !pinHashBase64.isNullOrBlank() && !pinSaltBase64.isNullOrBlank()
 
     var pinChangeCount: Int
-        get() = prefs.getInt(KEY_PIN_CHANGE_COUNT, 0).coerceAtLeast(0)
+        get() = securityPrefs.getInt(KEY_PIN_CHANGE_COUNT, 0).coerceAtLeast(0)
         set(value) {
-            prefs.edit().putInt(KEY_PIN_CHANGE_COUNT, value.coerceAtLeast(0)).commit()
+            securityPrefs.edit().putInt(KEY_PIN_CHANGE_COUNT, value.coerceAtLeast(0)).commit()
+            writeAtomicBackupSnapshot()
         }
 
     var lastPinChangedAtMillis: Long
-        get() = prefs.getLong(KEY_LAST_PIN_CHANGED_AT_MILLIS, 0L)
+        get() = securityPrefs.getLong(KEY_LAST_PIN_CHANGED_AT_MILLIS, 0L)
         set(value) {
-            prefs.edit().putLong(KEY_LAST_PIN_CHANGED_AT_MILLIS, value.coerceAtLeast(0L)).commit()
+            securityPrefs.edit().putLong(KEY_LAST_PIN_CHANGED_AT_MILLIS, value.coerceAtLeast(0L)).commit()
+            writeAtomicBackupSnapshot()
         }
 
     var lastPinChangedSource: String
-        get() = prefs.getString(KEY_LAST_PIN_CHANGED_SOURCE, "").orEmpty()
+        get() = securityPrefs.getString(KEY_LAST_PIN_CHANGED_SOURCE, "").orEmpty()
         set(value) {
-            prefs.edit().putString(KEY_LAST_PIN_CHANGED_SOURCE, value).commit()
+            securityPrefs.edit().putString(KEY_LAST_PIN_CHANGED_SOURCE, value).commit()
+            writeAtomicBackupSnapshot()
         }
 
+    fun savePinCredentialsAtomic(
+        hashBase64: String,
+        saltBase64: String,
+        changeCount: Int,
+        changedAtMillis: Long,
+        source: String
+    ) {
+        securityPrefs.edit()
+            .putString(KEY_PIN_HASH, hashBase64)
+            .putString(KEY_PIN_SALT, saltBase64)
+            .putInt(KEY_PIN_CHANGE_COUNT, changeCount.coerceAtLeast(0))
+            .putLong(KEY_LAST_PIN_CHANGED_AT_MILLIS, changedAtMillis.coerceAtLeast(0L))
+            .putString(KEY_LAST_PIN_CHANGED_SOURCE, source)
+            .commit()
+        writeAtomicBackupSnapshot()
+    }
+
     var activeSessionId: Long
-        get() = prefs.getLong(KEY_ACTIVE_SESSION_ID, -1L)
+        get() = runtimePrefs.getLong(KEY_ACTIVE_SESSION_ID, -1L)
         set(value) {
-            prefs.edit().putLong(KEY_ACTIVE_SESSION_ID, value).commit()
+            runtimePrefs.edit().putLong(KEY_ACTIVE_SESSION_ID, value).commit()
         }
 
     var failedPinAttempts: Int
-        get() = prefs.getInt(KEY_FAILED_ATTEMPTS, 0)
+        get() = runtimePrefs.getInt(KEY_FAILED_ATTEMPTS, 0)
         set(value) {
-            prefs.edit().putInt(KEY_FAILED_ATTEMPTS, value).commit()
+            runtimePrefs.edit().putInt(KEY_FAILED_ATTEMPTS, value).commit()
         }
 
     var pinCooldownUntilMillis: Long
-        get() = prefs.getLong(KEY_PIN_COOLDOWN_UNTIL, 0L)
+        get() = runtimePrefs.getLong(KEY_PIN_COOLDOWN_UNTIL, 0L)
         set(value) {
-            prefs.edit().putLong(KEY_PIN_COOLDOWN_UNTIL, value).commit()
+            runtimePrefs.edit().putLong(KEY_PIN_COOLDOWN_UNTIL, value).commit()
         }
 
     var tvServerEnabled: Boolean
-        get() = prefs.getBoolean(KEY_TV_SERVER_ENABLED, deviceRole == DeviceRole.TV_GUARD)
+        get() = securityPrefs.getBoolean(KEY_TV_SERVER_ENABLED, deviceRole == DeviceRole.TV_GUARD)
         set(value) {
-            prefs.edit().putBoolean(KEY_TV_SERVER_ENABLED, value).commit()
+            securityPrefs.edit().putBoolean(KEY_TV_SERVER_ENABLED, value).commit()
         }
 
     var lastRemoteTvHost: String
-        get() = prefs.getString(KEY_LAST_REMOTE_HOST, "").orEmpty()
+        get() = securityPrefs.getString(KEY_LAST_REMOTE_HOST, "").orEmpty()
         set(value) {
-            prefs.edit().putString(KEY_LAST_REMOTE_HOST, value.trim()).commit()
+            securityPrefs.edit().putString(KEY_LAST_REMOTE_HOST, value.trim()).commit()
+            writeAtomicBackupSnapshot()
         }
 
     var lastRemoteTvPort: Int
-        get() = prefs.getInt(KEY_LAST_REMOTE_PORT, 8745)
+        get() = securityPrefs.getInt(KEY_LAST_REMOTE_PORT, 8745)
         set(value) {
-            prefs.edit().putInt(KEY_LAST_REMOTE_PORT, value).commit()
+            securityPrefs.edit().putInt(KEY_LAST_REMOTE_PORT, value).commit()
+            writeAtomicBackupSnapshot()
         }
 
     var lastRemotePairToken: String
-        get() = prefs.getString(KEY_LAST_REMOTE_PAIR_TOKEN, "").orEmpty()
+        get() = securityPrefs.getString(KEY_LAST_REMOTE_PAIR_TOKEN, "").orEmpty()
         set(value) {
-            prefs.edit().putString(KEY_LAST_REMOTE_PAIR_TOKEN, value.trim()).commit()
+            securityPrefs.edit().putString(KEY_LAST_REMOTE_PAIR_TOKEN, value.trim()).commit()
+            writeAtomicBackupSnapshot()
         }
+
+    fun saveLastRemoteConnection(host: String, port: Int, pairToken: String) {
+        val editor = securityPrefs.edit()
+            .putString(KEY_LAST_REMOTE_HOST, host.trim())
+            .putInt(KEY_LAST_REMOTE_PORT, port)
+        if (pairToken.isNotBlank()) {
+            editor.putString(KEY_LAST_REMOTE_PAIR_TOKEN, pairToken.trim())
+        }
+        editor.commit()
+        writeAtomicBackupSnapshot()
+    }
 
     var pairingCode: String
         get() {
-            val existing = prefs.getString(KEY_PAIRING_CODE, null)
+            val existing = securityPrefs.getString(KEY_PAIRING_CODE, null)
             if (!existing.isNullOrBlank() && existing.length == 6) return existing
             val generated = generatePairingCode()
-            prefs.edit().putString(KEY_PAIRING_CODE, generated).commit()
+            securityPrefs.edit().putString(KEY_PAIRING_CODE, generated).commit()
+            writeAtomicBackupSnapshot()
             return generated
         }
         set(value) {
-            prefs.edit().putString(KEY_PAIRING_CODE, value).commit()
+            securityPrefs.edit().putString(KEY_PAIRING_CODE, value).commit()
+            writeAtomicBackupSnapshot()
         }
 
     var tvPairToken: String
         get() {
-            val existing = prefs.getString(KEY_TV_PAIR_TOKEN, null)
+            val existing = securityPrefs.getString(KEY_TV_PAIR_TOKEN, null)
             if (!existing.isNullOrBlank()) return existing
             val fresh = generatePairToken()
-            prefs.edit().putString(KEY_TV_PAIR_TOKEN, fresh).commit()
+            securityPrefs.edit().putString(KEY_TV_PAIR_TOKEN, fresh).commit()
+            writeAtomicBackupSnapshot()
             return fresh
         }
         set(value) {
-            prefs.edit().putString(KEY_TV_PAIR_TOKEN, value).commit()
+            securityPrefs.edit().putString(KEY_TV_PAIR_TOKEN, value).commit()
+            writeAtomicBackupSnapshot()
         }
 
     fun regeneratePairingCode(): String {
         val freshCode = generatePairingCode()
         val freshToken = generatePairToken()
-        prefs.edit()
+        securityPrefs.edit()
             .putString(KEY_PAIRING_CODE, freshCode)
             .putString(KEY_TV_PAIR_TOKEN, freshToken)
             .commit()
+        writeAtomicBackupSnapshot()
         return freshCode
     }
 
     var isTvStandbyBlackout: Boolean
-        get() = prefs.getBoolean(KEY_TV_STANDBY_BLACKOUT, false)
+        get() = runtimePrefs.getBoolean(KEY_TV_STANDBY_BLACKOUT, false)
         set(value) {
-            prefs.edit().putBoolean(KEY_TV_STANDBY_BLACKOUT, value).commit()
+            runtimePrefs.edit().putBoolean(KEY_TV_STANDBY_BLACKOUT, value).commit()
         }
 
     var parentOwnerName: String
-        get() = prefs.getString(KEY_PARENT_OWNER_NAME, DEFAULT_PARENT_OWNER_NAME)
+        get() = securityPrefs.getString(KEY_PARENT_OWNER_NAME, DEFAULT_PARENT_OWNER_NAME)
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: DEFAULT_PARENT_OWNER_NAME
         set(value) {
             val clean = value.trim().ifEmpty { DEFAULT_PARENT_OWNER_NAME }
-            prefs.edit().putString(KEY_PARENT_OWNER_NAME, clean).commit()
+            securityPrefs.edit().putString(KEY_PARENT_OWNER_NAME, clean).commit()
+            writeAtomicBackupSnapshot()
         }
 
     var isAudioMutedByLockout: Boolean
-        get() = prefs.getBoolean(KEY_AUDIO_MUTED_BY_LOCKOUT, false)
+        get() = runtimePrefs.getBoolean(KEY_AUDIO_MUTED_BY_LOCKOUT, false)
         set(value) {
-            prefs.edit().putBoolean(KEY_AUDIO_MUTED_BY_LOCKOUT, value).commit()
+            runtimePrefs.edit().putBoolean(KEY_AUDIO_MUTED_BY_LOCKOUT, value).commit()
         }
+
+    private fun migrateLegacySecurityKeysFromRuntimePrefs() {
+        val editor = securityPrefs.edit()
+        var changed = false
+
+        fun copyStringIfMissing(key: String) {
+            if (!securityPrefs.contains(key) && runtimePrefs.contains(key)) {
+                val value = runtimePrefs.getString(key, null)
+                if (value != null) {
+                    editor.putString(key, value)
+                    changed = true
+                }
+            }
+        }
+
+        fun copyIntIfMissing(key: String, defaultVal: Int) {
+            if (!securityPrefs.contains(key) && runtimePrefs.contains(key)) {
+                editor.putInt(key, runtimePrefs.getInt(key, defaultVal))
+                changed = true
+            }
+        }
+
+        fun copyLongIfMissing(key: String, defaultVal: Long) {
+            if (!securityPrefs.contains(key) && runtimePrefs.contains(key)) {
+                editor.putLong(key, runtimePrefs.getLong(key, defaultVal))
+                changed = true
+            }
+        }
+
+        fun copyBooleanIfMissing(key: String, defaultVal: Boolean) {
+            if (!securityPrefs.contains(key) && runtimePrefs.contains(key)) {
+                editor.putBoolean(key, runtimePrefs.getBoolean(key, defaultVal))
+                changed = true
+            }
+        }
+
+        copyStringIfMissing(KEY_PIN_HASH)
+        copyStringIfMissing(KEY_PIN_SALT)
+        copyIntIfMissing(KEY_PIN_CHANGE_COUNT, 0)
+        copyLongIfMissing(KEY_LAST_PIN_CHANGED_AT_MILLIS, 0L)
+        copyStringIfMissing(KEY_LAST_PIN_CHANGED_SOURCE)
+        copyStringIfMissing(KEY_PAIRING_CODE)
+        copyStringIfMissing(KEY_TV_PAIR_TOKEN)
+        copyStringIfMissing(KEY_LAST_REMOTE_HOST)
+        copyIntIfMissing(KEY_LAST_REMOTE_PORT, 8745)
+        copyStringIfMissing(KEY_LAST_REMOTE_PAIR_TOKEN)
+        copyStringIfMissing(KEY_PARENT_OWNER_NAME)
+        copyIntIfMissing(KEY_WATCH_LIMIT_MINUTES, DEFAULT_WATCH_MINUTES)
+        copyIntIfMissing(KEY_BREAK_DURATION_MINUTES, DEFAULT_BREAK_MINUTES)
+        copyBooleanIfMissing(KEY_SHUFFLED_KEYPAD, true)
+        copyBooleanIfMissing(KEY_LOCK_TO_KIDS_ON_BOOT, true)
+        copyBooleanIfMissing(KEY_AUTO_SLEEP_ON_LOCKOUT, false)
+        copyBooleanIfMissing(KEY_REQUIRE_PIN_FOR_PAIRED_PHONE, false)
+        copyBooleanIfMissing(KEY_TV_SERVER_ENABLED, isTvDevice)
+
+        if (!securityPrefs.getBoolean(KEY_SECURITY_SPLIT_MIGRATED, false)) {
+            editor.putBoolean(KEY_SECURITY_SPLIT_MIGRATED, true)
+            changed = true
+        }
+        if (changed) {
+            editor.commit()
+            writeAtomicBackupSnapshot()
+        }
+    }
+
+    private fun backupFiles(): List<File> {
+        val list = mutableListOf<File>()
+        runCatching { File(storageContext.filesDir, BACKUP_FILE_NAME) }.getOrNull()?.let { list.add(it) }
+        if (isUserUnlocked) {
+            runCatching { File(appContext.filesDir, BACKUP_FILE_NAME) }.getOrNull()?.let { ceFile ->
+                if (list.none { it.absolutePath == ceFile.absolutePath }) {
+                    list.add(ceFile)
+                }
+            }
+        }
+        return list
+    }
+
+    private fun writeAtomicBackupSnapshot() {
+        val json = JSONObject().apply {
+            put("pinHash", securityPrefs.getString(KEY_PIN_HASH, "") ?: "")
+            put("pinSalt", securityPrefs.getString(KEY_PIN_SALT, "") ?: "")
+            put("pinChangeCount", securityPrefs.getInt(KEY_PIN_CHANGE_COUNT, 0))
+            put("lastPinChangedAtMillis", securityPrefs.getLong(KEY_LAST_PIN_CHANGED_AT_MILLIS, 0L))
+            put("lastPinChangedSource", securityPrefs.getString(KEY_LAST_PIN_CHANGED_SOURCE, "") ?: "")
+            put("pairingCode", securityPrefs.getString(KEY_PAIRING_CODE, "") ?: "")
+            put("tvPairToken", securityPrefs.getString(KEY_TV_PAIR_TOKEN, "") ?: "")
+            put("lastRemoteHost", securityPrefs.getString(KEY_LAST_REMOTE_HOST, "") ?: "")
+            put("lastRemotePort", securityPrefs.getInt(KEY_LAST_REMOTE_PORT, 8745))
+            put("lastRemotePairToken", securityPrefs.getString(KEY_LAST_REMOTE_PAIR_TOKEN, "") ?: "")
+            put("parentOwnerName", securityPrefs.getString(KEY_PARENT_OWNER_NAME, DEFAULT_PARENT_OWNER_NAME) ?: DEFAULT_PARENT_OWNER_NAME)
+            put("watchLimitMinutes", securityPrefs.getInt(KEY_WATCH_LIMIT_MINUTES, DEFAULT_WATCH_MINUTES))
+            put("breakDurationMinutes", securityPrefs.getInt(KEY_BREAK_DURATION_MINUTES, DEFAULT_BREAK_MINUTES))
+            put("updatedAt", System.currentTimeMillis())
+        }.toString()
+
+        backupFiles().forEach { target ->
+            runCatching {
+                target.parentFile?.mkdirs()
+                val tmp = File(target.parentFile, "${target.name}.tmp")
+                tmp.writeText(json, Charsets.UTF_8)
+                if (!tmp.renameTo(target)) {
+                    target.writeText(json, Charsets.UTF_8)
+                    tmp.delete()
+                }
+            }
+        }
+    }
+
+    private fun restoreSecurityPrefsFromAtomicBackupIfMissing() {
+        val needsPinRestore = !securityPrefs.contains(KEY_PIN_HASH) ||
+            securityPrefs.getString(KEY_PIN_HASH, null).isNullOrBlank()
+        val needsTokenRestore = securityPrefs.getString(KEY_TV_PAIR_TOKEN, null).isNullOrBlank() ||
+            securityPrefs.getString(KEY_LAST_REMOTE_PAIR_TOKEN, null).isNullOrBlank()
+        if (!needsPinRestore && !needsTokenRestore) return
+
+        val snapshot = backupFiles()
+            .asSequence()
+            .filter { it.exists() && it.length() > 10L }
+            .mapNotNull { file -> runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull() }
+            .maxByOrNull { it.optLong("updatedAt", 0L) }
+            ?: return
+
+        val editor = securityPrefs.edit()
+        var restored = false
+
+        val backupHash = snapshot.optString("pinHash", "")
+        val backupSalt = snapshot.optString("pinSalt", "")
+        if (needsPinRestore && backupHash.isNotBlank() && backupSalt.isNotBlank()) {
+            editor.putString(KEY_PIN_HASH, backupHash)
+            editor.putString(KEY_PIN_SALT, backupSalt)
+            editor.putInt(KEY_PIN_CHANGE_COUNT, snapshot.optInt("pinChangeCount", 0).coerceAtLeast(0))
+            editor.putLong(KEY_LAST_PIN_CHANGED_AT_MILLIS, snapshot.optLong("lastPinChangedAtMillis", 0L).coerceAtLeast(0L))
+            editor.putString(KEY_LAST_PIN_CHANGED_SOURCE, snapshot.optString("lastPinChangedSource", ""))
+            restored = true
+        }
+
+        val backupPairCode = snapshot.optString("pairingCode", "")
+        if (securityPrefs.getString(KEY_PAIRING_CODE, null).isNullOrBlank() && backupPairCode.length == 6) {
+            editor.putString(KEY_PAIRING_CODE, backupPairCode)
+            restored = true
+        }
+
+        val backupTvToken = snapshot.optString("tvPairToken", "")
+        if (securityPrefs.getString(KEY_TV_PAIR_TOKEN, null).isNullOrBlank() && backupTvToken.isNotBlank()) {
+            editor.putString(KEY_TV_PAIR_TOKEN, backupTvToken)
+            restored = true
+        }
+
+        val backupRemoteHost = snapshot.optString("lastRemoteHost", "")
+        if (securityPrefs.getString(KEY_LAST_REMOTE_HOST, null).isNullOrBlank() && backupRemoteHost.isNotBlank()) {
+            editor.putString(KEY_LAST_REMOTE_HOST, backupRemoteHost)
+            editor.putInt(KEY_LAST_REMOTE_PORT, snapshot.optInt("lastRemotePort", 8745))
+            restored = true
+        }
+
+        val backupRemoteToken = snapshot.optString("lastRemotePairToken", "")
+        if (securityPrefs.getString(KEY_LAST_REMOTE_PAIR_TOKEN, null).isNullOrBlank() && backupRemoteToken.isNotBlank()) {
+            editor.putString(KEY_LAST_REMOTE_PAIR_TOKEN, backupRemoteToken)
+            restored = true
+        }
+
+        val backupOwner = snapshot.optString("parentOwnerName", "")
+        if (!securityPrefs.contains(KEY_PARENT_OWNER_NAME) && backupOwner.isNotBlank()) {
+            editor.putString(KEY_PARENT_OWNER_NAME, backupOwner)
+            restored = true
+        }
+
+        if (restored) {
+            editor.commit()
+        }
+    }
 
     companion object {
         private const val PREFS_NAME = "kidshield_guard_prefs"
+        private const val SECURITY_PREFS_NAME = "kidshield_security_prefs"
+        private const val BACKUP_FILE_NAME = "kidshield_pin_vault.json"
+        private const val KEY_CE_MIGRATED = "ce_de_migrated_v13"
+        private const val KEY_SECURITY_SPLIT_MIGRATED = "security_split_migrated_v13"
+
         const val DEFAULT_PARENT_OWNER_NAME = "Hội Nguyễn"
         const val DEFAULT_WATCH_MINUTES = 60
         const val DEFAULT_BREAK_MINUTES = 60

@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -42,11 +44,38 @@ class WatchGuardForegroundService : Service() {
     private var lastLockoutForegroundPushMs: Long = 0L
     private var tvRemoteServer: TvRemoteServer? = null
     private var lockOverlayController: TvLockOverlayController? = null
+    private var screenStateReceiverRegistered = false
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT) {
+                val app = application as? KidShieldApp ?: return
+                val state = app.repository.guardState.value
+                if (!state.isTvDevice || state.deviceRole != DeviceRole.TV_GUARD) return
+                syncVpnBlockState(state)
+                syncOverlayOnMainThread(state, forceImmediateBringToFront = true)
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         ensureChannel()
         lockOverlayController = TvLockOverlayController(this)
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                screenStateReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            screenStateReceiverRegistered = true
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -69,7 +98,7 @@ class WatchGuardForegroundService : Service() {
 
         if (intent?.action == ACTION_SYNC_OVERLAY_ONLY) {
             syncVpnBlockState(initialState)
-            syncOverlayOnMainThread(initialState)
+            syncOverlayOnMainThread(initialState, forceImmediateBringToFront = true)
             return START_STICKY
         }
 
@@ -135,7 +164,10 @@ class WatchGuardForegroundService : Service() {
         lastBlockedState = shouldBlock
     }
 
-    private fun syncOverlayOnMainThread(state: GuardState) {
+    private fun syncOverlayOnMainThread(
+        state: GuardState,
+        forceImmediateBringToFront: Boolean = false
+    ) {
         val lockoutActive = state.isTvDevice &&
             state.deviceRole == DeviceRole.TV_GUARD &&
             (state.isTvStandbyBlackout || (state.isNetworkBlocked && (state.isKidsLockedOut || state.isTimerPaused)))
@@ -146,7 +178,9 @@ class WatchGuardForegroundService : Service() {
         if (lockoutActive && !MainActivity.isForeground && !state.isParentUnlockedInApp) {
             TvPowerController.muteForLockout(this)
             val now = System.currentTimeMillis()
-            if (now - lastLockoutForegroundPushMs >= 3_000L && TvLockOverlayController.canDrawOverlays(this)) {
+            if ((forceImmediateBringToFront || now - lastLockoutForegroundPushMs >= 1_200L) &&
+                TvLockOverlayController.canDrawOverlays(this)
+            ) {
                 lastLockoutForegroundPushMs = now
                 bringLockoutToFront(this)
             }
@@ -168,6 +202,9 @@ class WatchGuardForegroundService : Service() {
         val (title, body) = when {
             state.deviceRole == DeviceRole.PARENT_REMOTE -> {
                 "Điều khiển Xiaomi TV (Phụ huynh)" to "Điện thoại luôn giữ mạng bình thường để điều khiển TV"
+            }
+            state.isTvStandbyBlackout -> {
+                "TV đã tắt theo lệnh Phụ huynh" to getString(R.string.network_status_blocked)
             }
             state.activeMode == WatchMode.FAMILY -> {
                 getString(R.string.mode_family) to getString(R.string.family_rule_summary)
@@ -223,6 +260,10 @@ class WatchGuardForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        if (screenStateReceiverRegistered) {
+            runCatching { unregisterReceiver(screenStateReceiver) }
+            screenStateReceiverRegistered = false
+        }
         mainHandler.post { lockOverlayController?.hide() }
         tvRemoteServer?.stop()
         reportWarmJob?.cancel()

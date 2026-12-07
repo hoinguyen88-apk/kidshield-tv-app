@@ -12,7 +12,8 @@ class KidShieldApp : Application() {
         WatchGuardRepository(
             context = this,
             prefs = preferences,
-            watchDao = database.watchDao()
+            watchDao = database.watchDao(),
+            securityVaultDao = database.securityVaultDao()
         )
     }
 }

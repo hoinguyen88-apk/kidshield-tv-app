@@ -287,24 +287,23 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
         }
     }
 
-    DisposableEffect(guardState.isTvStandbyBlackout) {
-        val activity = context as? Activity
-        val window = activity?.window
-        if (window != null) {
-            val params = window.attributes
-            params.screenBrightness = if (guardState.isTvStandbyBlackout) {
-                0.01f
+    val openAppBatterySettings: () -> Unit = {
+        val appDetailsIntent = Intent(
+            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            android.net.Uri.parse("package:${context.packageName}")
+        )
+        val opened = runCatching {
+            if (appDetailsIntent.resolveActivity(context.packageManager) != null) {
+                context.startActivity(appDetailsIntent)
+                true
             } else {
-                WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                false
             }
-            window.attributes = params
-        }
-        onDispose {
-            if (window != null && guardState.isTvStandbyBlackout) {
-                val params = window.attributes
-                params.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-                window.attributes = params
-            }
+        }.getOrDefault(false)
+        if (!opened) {
+            viewModel.showBannerMessage(
+                "Hãy vào Cài đặt TV -> Ứng dụng -> KidShield TV -> Pin/Tiết kiệm pin -> chọn Không tối ưu hóa để giữ khóa chạy nền ổn định."
+            )
         }
     }
 
@@ -369,11 +368,17 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
 
     val requestDeviceAdminSetup: () -> Unit = {
         val intent = TvPowerController.buildEnableDeviceAdminIntent(context)
-        if (intent.resolveActivity(context.packageManager) != null) {
-            deviceAdminLauncher.launch(intent)
-        } else {
+        val launched = runCatching {
+            if (intent.resolveActivity(context.packageManager) != null) {
+                deviceAdminLauncher.launch(intent)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+        if (!launched) {
             viewModel.showBannerMessage(
-                "Thiết bị này không mở được trang Device Admin; lệnh Tắt TV vẫn sẽ ngắt mạng, tắt tiếng và tối màn hình."
+                "Xiaomi Google TV hạn chế Device Admin — lệnh Tắt TV vẫn sẽ đè thông báo khóa, tắt tiếng & ngắt mạng như khi hết giờ xem."
             )
         }
     }
@@ -484,6 +489,7 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
                                 },
                                 onRegeneratePairingCode = viewModel::regeneratePairingCode,
                                 onRequestDeviceAdmin = requestDeviceAdminSetup,
+                                onOpenAppBatterySettings = openAppBatterySettings,
                                 onOpenPhoneRemote = {
                                     navigateTo(AppDestination.Remote)
                                 }
@@ -565,6 +571,7 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
                                 },
                                 onLockParentPanel = viewModel::lockParentPanel,
                                 onRequestDeviceAdmin = requestDeviceAdminSetup,
+                                onOpenAppBatterySettings = openAppBatterySettings,
                                 onUpdateParentOwnerName = viewModel::setParentOwnerName
                             )
                         }
@@ -576,8 +583,12 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
         if (guardState.isTvDevice && guardState.deviceRole == DeviceRole.TV_GUARD && guardState.isTvStandbyBlackout) {
             TvStandbyBlackoutOverlay(
                 parentOwnerName = guardState.parentOwnerName,
+                isOverlayPermissionGranted = guardState.isOverlayPermissionGranted,
                 onUnlockWithPin = {
                     viewModel.requestPinAction(PinAction.VERIFY_WAKE_LOCAL_TV)
+                },
+                onOpenParentSettings = {
+                    viewModel.requestPinAction(PinAction.VERIFY_OPEN_SETTINGS)
                 }
             )
         } else if (
@@ -615,12 +626,15 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
 @Composable
 private fun TvStandbyBlackoutOverlay(
     parentOwnerName: String,
-    onUnlockWithPin: () -> Unit
+    isOverlayPermissionGranted: Boolean,
+    onUnlockWithPin: () -> Unit,
+    onOpenParentSettings: () -> Unit
 ) {
     BackHandler {
-        onUnlockWithPin()
+        // Prevent children from backing out of the remote TV power-off lockout screen
     }
 
+    val semantic = LocalKidShieldColors.current
     val focusRequester = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
@@ -630,52 +644,94 @@ private fun TvStandbyBlackoutOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
-            .padding(32.dp),
+            .background(Color(0xFA050814))
+            .padding(28.dp),
         contentAlignment = Alignment.Center
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            modifier = Modifier.widthIn(max = 440.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier.widthIn(max = 520.dp)
         ) {
             Icon(
                 imageVector = Icons.Default.PowerSettingsNew,
-                contentDescription = "TV đã tắt",
-                tint = Color(0xFF475569),
+                contentDescription = "TV đã tắt từ xa",
+                tint = semantic.locked,
                 modifier = Modifier.size(56.dp)
             )
             Text(
                 text = "TV đã được Phụ huynh tắt từ xa",
-                style = MaterialTheme.typography.titleLarge,
-                color = Color(0xFF94A3B8),
+                style = MaterialTheme.typography.headlineMedium,
+                color = Color.White,
                 textAlign = TextAlign.Center
             )
+            androidx.compose.material3.Surface(
+                shape = RoundedCornerShape(50),
+                color = Color(0xFF1E293B),
+                modifier = Modifier.testTag("tv_standby_owner_badge")
+            ) {
+                Text(
+                    text = "Phụ huynh quản lý: $parentOwnerName",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = Color(0xFF38BDF8),
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 7.dp),
+                    textAlign = TextAlign.Center
+                )
+            }
             Text(
-                text = "Phụ huynh quản lý: $parentOwnerName • KidShield TV v${BuildConfig.VERSION_NAME}",
-                style = MaterialTheme.typography.labelLarge,
-                color = Color(0xFF38BDF8),
+                text = "Mạng TV đã ngắt, âm thanh đã tắt và toàn bộ ứng dụng/trò chơi đã bị khóa như khi hết giờ xem.",
+                style = MaterialTheme.typography.bodyLarge,
+                color = Color(0xFFCBD5E1),
                 textAlign = TextAlign.Center
             )
-            Text(
-                text = "Mạng TV đã ngắt và âm thanh đã dừng. Mở lại từ điện thoại hoặc nhập mã PIN 8 số trên TV.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = Color(0xFF64748B),
-                textAlign = TextAlign.Center
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            OutlinedButton(
+            androidx.compose.material3.Surface(
+                shape = RoundedCornerShape(50),
+                color = semantic.lockedContainer
+            ) {
+                Text(
+                    text = "Chờ Phụ huynh mở lại từ điện thoại hoặc nhập PIN 8 số",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = semantic.locked,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                    textAlign = TextAlign.Center
+                )
+            }
+            if (!isOverlayPermissionGranted) {
+                Text(
+                    text = "Mẹo: Phụ huynh hãy cấp quyền \"Hiển thị trên ứng dụng khác\" để đè khóa mọi game/app nếu bé bấm nút Home.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = semantic.warning,
+                    textAlign = TextAlign.Center
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            androidx.compose.material3.Button(
                 onClick = onUnlockWithPin,
                 modifier = Modifier
-                    .height(50.dp)
+                    .height(52.dp)
                     .focusRequester(focusRequester)
-                    .tvFocusHighlight(shape = RoundedCornerShape(25.dp), focusedBorderColor = Color(0xFF94A3B8))
+                    .tvFocusHighlight(shape = RoundedCornerShape(26.dp), focusedBorderColor = Color.White)
                     .testTag("tv_standby_unlock_button")
             ) {
                 Icon(Icons.Default.LockOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Mở lại TV (PIN 8 số)")
             }
+            OutlinedButton(
+                onClick = onOpenParentSettings,
+                modifier = Modifier
+                    .height(48.dp)
+                    .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
+                    .testTag("tv_standby_parent_settings_button")
+            ) {
+                Text("Vào Cài đặt Phụ huynh (PIN 8 số)")
+            }
+            Text(
+                text = "KidShield TV • Phiên bản v${BuildConfig.VERSION_NAME}",
+                style = MaterialTheme.typography.labelMedium,
+                color = Color(0xFF64748B),
+                textAlign = TextAlign.Center
+            )
         }
     }
 }

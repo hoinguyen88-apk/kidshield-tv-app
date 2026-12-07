@@ -457,6 +457,7 @@ fun PhoneRemoteScreen(
                         )
                     }
 
+                    val isRemotePoweredOff = connectedStatus.isTvStandbyBlackout
                     val isBreakCooldown = !isFamily &&
                         connectedStatus.isKidsLockedOut &&
                         connectedStatus.lockReason == LockReason.ONE_HOUR_LIMIT &&
@@ -466,6 +467,7 @@ fun PhoneRemoteScreen(
                         modifier = Modifier.fillMaxWidth(),
                         shape = MaterialTheme.shapes.medium,
                         color = when {
+                            isRemotePoweredOff -> semantic.lockedContainer
                             isFamily -> semantic.familyContainer
                             isBreakCooldown -> semantic.warningContainer
                             else -> semantic.kidsSafeContainer.copy(alpha = 0.7f)
@@ -480,12 +482,18 @@ fun PhoneRemoteScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = if (isFamily) "TV đang ở Chế độ Gia đình" else "TV đang ở Chế độ Trẻ em",
+                                    text = when {
+                                        isRemotePoweredOff -> "TV đang tắt & đè thông báo khóa"
+                                        isFamily -> "TV đang ở Chế độ Gia đình"
+                                        else -> "TV đang ở Chế độ Trẻ em"
+                                    },
                                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                                     color = Color.White
                                 )
                                 Text(
                                     text = when {
+                                        isRemotePoweredOff ->
+                                            "Đã ngắt mạng, tắt tiếng và đè màn hình khóa trên TV (chờ Phụ huynh mở lại)"
                                         isFamily -> "Mở khóa hoàn toàn cho cả gia đình"
                                         connectedStatus.lockReason == LockReason.BEDTIME_CURFEW ->
                                             "TV đã khóa giới nghiêm 21:00 (Điện thoại vẫn dùng bình thường)"
@@ -501,7 +509,13 @@ fun PhoneRemoteScreen(
                                 )
                             }
                             Column(horizontalAlignment = Alignment.End) {
-                                if (isBreakCooldown) {
+                                if (isRemotePoweredOff) {
+                                    Text(
+                                        text = "Đã tắt",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = semantic.locked
+                                    )
+                                } else if (isBreakCooldown) {
                                     Text(
                                         text = "Chờ mở lại",
                                         style = MaterialTheme.typography.labelSmall,
@@ -510,12 +524,13 @@ fun PhoneRemoteScreen(
                                 }
                                 Text(
                                     text = when {
+                                        isRemotePoweredOff -> "KHÓA"
                                         isFamily -> "∞"
                                         isBreakCooldown -> formatMinutesSeconds(connectedStatus.breakRemainingSeconds)
                                         else -> formatMinutesSeconds(connectedStatus.effectiveRemainingSeconds)
                                     },
                                     style = MaterialTheme.typography.headlineMedium,
-                                    color = Color.White
+                                    color = if (isRemotePoweredOff) semantic.locked else Color.White
                                 )
                             }
                         }

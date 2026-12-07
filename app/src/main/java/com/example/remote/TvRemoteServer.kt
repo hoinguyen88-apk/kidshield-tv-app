@@ -285,9 +285,9 @@ class TvRemoteServer(
             RemoteCommandAction.POWER_OFF_TV -> {
                 val hwSleep = repository.turnOffTvRemotely()
                 if (hwSleep) {
-                    "Đã tắt màn hình TV (chế độ ngủ), dừng âm thanh và ngắt mạng"
+                    "Đã tắt màn hình TV (chế độ ngủ), đè thông báo khóa, tắt tiếng và ngắt mạng"
                 } else {
-                    "Đã ngắt mạng, dừng âm thanh và phủ màn hình tắt trên TV"
+                    "Đã ngắt mạng, tắt tiếng và đè thông báo khóa trên TV (như khi hết giờ xem)"
                 }
             }
             RemoteCommandAction.WAKE_TV -> {

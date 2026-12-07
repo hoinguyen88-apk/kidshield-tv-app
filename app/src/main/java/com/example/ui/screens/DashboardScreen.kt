@@ -90,6 +90,7 @@ fun DashboardScreen(
     onTogglePause: () -> Unit,
     onRegeneratePairingCode: () -> Unit = {},
     onRequestDeviceAdmin: () -> Unit = {},
+    onOpenAppBatterySettings: () -> Unit = {},
     onOpenPhoneRemote: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -131,6 +132,7 @@ fun DashboardScreen(
                         onRequestVpnPermission = onRequestVpnPermission,
                         onRequestOverlayPermission = onRequestOverlayPermission,
                         onRequestDeviceAdmin = onRequestDeviceAdmin,
+                        onOpenAppBatterySettings = onOpenAppBatterySettings,
                         onOpenPhoneRemote = onOpenPhoneRemote
                     )
                     LockoutWarningCard(guardState = guardState)
@@ -167,6 +169,7 @@ fun DashboardScreen(
                     onRequestVpnPermission = onRequestVpnPermission,
                     onRequestOverlayPermission = onRequestOverlayPermission,
                     onRequestDeviceAdmin = onRequestDeviceAdmin,
+                    onOpenAppBatterySettings = onOpenAppBatterySettings,
                     onOpenPhoneRemote = onOpenPhoneRemote
                 )
                 TimerRingCard(guardState = guardState)
@@ -498,6 +501,7 @@ private fun SetupAndVpnAlerts(
     onRequestVpnPermission: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onRequestDeviceAdmin: () -> Unit,
+    onOpenAppBatterySettings: () -> Unit,
     onOpenPhoneRemote: () -> Unit
 ) {
     val semantic = LocalKidShieldColors.current
@@ -553,14 +557,13 @@ private fun SetupAndVpnAlerts(
         }
     }
 
-    val totalSteps = 4
-    val doneSteps = listOf(
+    val requiredSteps = 3
+    val doneRequiredSteps = listOf(
         guardState.isPinConfigured,
         guardState.isVpnPermissionGranted,
-        guardState.isOverlayPermissionGranted,
-        guardState.isDeviceAdminActive
+        guardState.isOverlayPermissionGranted
     ).count { it }
-    val needsSetup = guardState.deviceRole == DeviceRole.TV_GUARD && doneSteps < totalSteps
+    val needsSetup = guardState.deviceRole == DeviceRole.TV_GUARD && doneRequiredSteps < requiredSteps
 
     AnimatedVisibility(visible = needsSetup) {
         Surface(
@@ -588,7 +591,7 @@ private fun SetupAndVpnAlerts(
                         color = semantic.kidsSafeContainer
                     ) {
                         Text(
-                            text = "Xong $doneSteps/$totalSteps",
+                            text = "Xong $doneRequiredSteps/$requiredSteps",
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                             color = semantic.kidsSafe,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
@@ -619,7 +622,7 @@ private fun SetupAndVpnAlerts(
                 SetupStepRow(
                     stepNumber = 3,
                     title = "Bật Khóa đè lên Game Offline",
-                    subtitle = "Hiển thị màn hình khóa đè lên game/app khác khi hết giờ",
+                    subtitle = "Đè thông báo khóa lên mọi app/game khi hết giờ hoặc khi tắt TV từ điện thoại",
                     isDone = guardState.isOverlayPermissionGranted,
                     actionLabel = "Cấp quyền",
                     onClick = onRequestOverlayPermission,
@@ -628,13 +631,24 @@ private fun SetupAndVpnAlerts(
 
                 SetupStepRow(
                     stepNumber = 4,
-                    title = "Bật quyền Tắt màn hình TV",
-                    subtitle = "Cho phép điện thoại tắt TV sang chế độ ngủ",
+                    title = "(Tùy chọn) Quyền Tắt màn hình TV",
+                    subtitle = "Xiaomi Google TV thường ẩn mục này; nếu không bật được vẫn đè thông báo khóa & ngắt mạng bình thường",
                     isDone = guardState.isDeviceAdminActive,
-                    actionLabel = "Kích hoạt",
+                    actionLabel = "Thử bật",
                     onClick = onRequestDeviceAdmin,
                     testTag = "enable_device_admin_button"
                 )
+
+                OutlinedButton(
+                    onClick = onOpenAppBatterySettings,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
+                        .testTag("setup_battery_unrestricted_button")
+                ) {
+                    Text("Mở Cài đặt App (Tắt Tiết kiệm pin để chạy nền ổn định)")
+                }
             }
         }
     }

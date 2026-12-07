@@ -84,6 +84,7 @@ fun SettingsScreen(
     onChangePin: () -> Unit,
     onLockParentPanel: () -> Unit,
     onRequestDeviceAdmin: () -> Unit = {},
+    onOpenAppBatterySettings: () -> Unit = {},
     onUpdateParentOwnerName: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -309,7 +310,7 @@ fun SettingsScreen(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Quyền tắt màn hình TV từ xa (Device Admin)",
+                            text = "Tắt màn hình TV & Chạy nền (Device Admin)",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -317,7 +318,7 @@ fun SettingsScreen(
                             text = if (guardState.isDeviceAdminActive) {
                                 "Đã kích hoạt — Điện thoại có thể đưa TV vào chế độ ngủ ngay lập tức"
                             } else {
-                                "Chưa bật — Nên bật trên Xiaomi TV để tắt hẳn màn hình khi ra lệnh từ điện thoại"
+                                "Tùy chọn — Xiaomi Google TV thường ẩn mục này; app sẽ tự đè thông báo khóa, tắt tiếng & ngắt mạng như khi hết giờ xem"
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = if (guardState.isDeviceAdminActive) semantic.kidsSafe else MaterialTheme.colorScheme.onSurfaceVariant
@@ -333,8 +334,18 @@ fun SettingsScreen(
                             .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
                             .testTag("settings_enable_device_admin_button")
                     ) {
-                        Text("Kích hoạt quyền tắt màn hình TV")
+                        Text("Thử kích hoạt quyền tắt màn hình TV")
                     }
+                }
+                OutlinedButton(
+                    onClick = onOpenAppBatterySettings,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
+                        .testTag("settings_battery_unrestricted_button")
+                ) {
+                    Text("Mở Cài đặt App (Tắt Tiết kiệm pin để giữ khóa chạy nền)")
                 }
             }
         }

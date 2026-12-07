@@ -161,12 +161,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _phoneRemoteState.update { it.copy(isScanning = true) }
 
+        var connectAttemptJob: Job? = null
         if (!autoConnectSuppressed &&
             savedHost.isNotBlank() &&
             _phoneRemoteState.value.connectedHost == null &&
             !_phoneRemoteState.value.isConnecting
         ) {
-            connectToTv(savedHost, savedPort, silentOnFailure = true)
+            connectAttemptJob = connectToTvJob(savedHost, savedPort, silentOnFailure = true)
         }
 
         discoveryJob = viewModelScope.launch {
@@ -178,11 +179,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _phoneRemoteState.update { it.copy(discoveredTvs = devices) }
                 if (!autoConnectSuppressed &&
                     devices.size == 1 &&
-                    _phoneRemoteState.value.connectedHost == null &&
-                    !_phoneRemoteState.value.isConnecting
+                    _phoneRemoteState.value.connectedHost == null
                 ) {
                     val onlyTv = devices.first()
-                    connectToTv(onlyTv.host, onlyTv.port, silentOnFailure = true)
+                    if (!_phoneRemoteState.value.isConnecting || onlyTv.host != savedHost) {
+                        connectAttemptJob?.cancel()
+                        connectAttemptJob = connectToTvJob(onlyTv.host, onlyTv.port, silentOnFailure = true)
+                    }
                 }
             }
         }
@@ -317,24 +320,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun connectToTv(host: String, port: Int, silentOnFailure: Boolean = false) {
+        connectToTvJob(host, port, silentOnFailure)
+    }
+
+    private fun connectToTvJob(host: String, port: Int, silentOnFailure: Boolean = false): Job? {
         val cleanHost = host.trim()
         if (cleanHost.isEmpty()) {
             if (!silentOnFailure) {
                 _phoneRemoteState.update { it.copy(connectionError = "Vui lòng nhập địa chỉ IP của TV") }
             }
-            return
+            return null
         }
         autoConnectSuppressed = false
-        viewModelScope.launch {
+        return viewModelScope.launch {
             _phoneRemoteState.update { it.copy(isConnecting = true, connectionError = null) }
             val result = remoteClient.fetchStatus(cleanHost, port)
             result.onSuccess { status ->
-                val savedHost = repository.guardState.value.lastRemoteTvHost
-                val keptToken = if (savedHost == cleanHost) {
-                    repository.guardState.value.lastRemotePairToken
-                } else {
-                    ""
-                }
+                val keptToken = repository.guardState.value.lastRemotePairToken
                 repository.saveLastRemoteTv(cleanHost, port, keptToken)
                 _phoneRemoteState.update {
                     it.copy(
@@ -657,6 +659,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     _statusBannerMessage.value = result.message
                                 }
                                 is RemoteCommandResult.Failure -> {
+                                    if (result.message.contains("ghép nối", ignoreCase = true)) {
+                                        repository.clearLastRemotePairToken()
+                                        _phoneRemoteState.update {
+                                            it.copy(connectedPairToken = "")
+                                        }
+                                    }
                                     _pinModalState.update {
                                         it.copy(
                                             isSubmitting = false,
@@ -971,6 +979,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
-        const val TV_KEY_DEBOUNCE_MS = 260L
+        const val TV_KEY_DEBOUNCE_MS = 90L
     }
 }
