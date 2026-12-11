@@ -306,7 +306,7 @@ class TvLockOverlayController(private val context: Context) {
             )
             state.isKidsLockedOut -> Triple(
                 "Đã hết ${state.watchLimitMinutes} phút xem TV!",
-                "Mạng TV đã ngắt và khóa tạm các trò chơi để bé nghỉ ngơi bảo vệ mắt.",
+                "Mạng TV đã ngắt và khóa tạm các trò chơi để bé nghỉ ngơi. Nhập PIN 8 số trên TV hoặc trên Điện thoại Phụ huynh để mở khóa.",
                 if (state.breakRemainingSeconds > 0) {
                     "Tự mở mạng lại sau ${formatMinutesSeconds(state.breakRemainingSeconds)}"
                 } else {

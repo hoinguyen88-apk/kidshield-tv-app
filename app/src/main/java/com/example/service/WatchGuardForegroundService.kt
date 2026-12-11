@@ -277,8 +277,12 @@ class WatchGuardForegroundService : Service() {
         private const val NOTIF_ID = 4201
         private const val ACTION_SYNC_OVERLAY_ONLY = "com.example.action.SYNC_OVERLAY_ONLY"
 
+        private fun resolvePreferences(context: Context): GuardPreferences {
+            return (context.applicationContext as? KidShieldApp)?.preferences ?: GuardPreferences(context)
+        }
+
         fun ensureRunning(context: Context) {
-            val prefs = GuardPreferences(context)
+            val prefs = resolvePreferences(context)
             if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) {
                 KidShieldVpnService.stopBlock(context)
                 stop(context)
@@ -289,7 +293,7 @@ class WatchGuardForegroundService : Service() {
         }
 
         fun syncOverlayImmediately(context: Context) {
-            val prefs = GuardPreferences(context)
+            val prefs = resolvePreferences(context)
             if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) {
                 KidShieldVpnService.stopBlock(context)
                 stop(context)
@@ -302,7 +306,7 @@ class WatchGuardForegroundService : Service() {
         }
 
         fun bringLockoutToFront(context: Context) {
-            val prefs = GuardPreferences(context)
+            val prefs = resolvePreferences(context)
             if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) return
             if (MainActivity.isForeground) return
             val intent = Intent(context, MainActivity::class.java).apply {

@@ -532,7 +532,17 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
                                 },
                                 onRemoteResetPin = {
                                     viewModel.requestPinAction(PinAction.REMOTE_RESET_PIN)
-                                }
+                                },
+                                onRemoteUnlockFamilyWithPin = {
+                                    viewModel.requestPinAction(PinAction.REMOTE_SWITCH_FAMILY, forcePinPrompt = true)
+                                },
+                                onRemoteGrantHourWithPin = {
+                                    viewModel.requestPinAction(PinAction.REMOTE_GRANT_1H, forcePinPrompt = true)
+                                },
+                                onRemoteVerifyPin = {
+                                    viewModel.requestPinAction(PinAction.REMOTE_VERIFY_PIN, forcePinPrompt = true)
+                                },
+                                onToggleRemoteRequirePin = viewModel::setRemoteRequirePinForPairedPhone
                             )
                         }
 
@@ -799,9 +809,9 @@ private fun TvKidsLockoutOverlay(
 
             Text(
                 text = if (isCurfew) {
-                    "Mạng TV đã ngắt và toàn bộ ứng dụng/trò chơi đã dừng. TV sẽ tự mở lại lúc 06:00 sáng (Chế độ Trẻ em)."
+                    "Mạng TV đã ngắt và toàn bộ ứng dụng/trò chơi đã dừng. TV sẽ tự mở lại lúc 06:00 sáng (Chế độ Trẻ em), hoặc Phụ huynh nhập PIN 8 số trên TV / Điện thoại."
                 } else {
-                    "Mạng TV đã ngắt, âm thanh đã tắt và toàn bộ ứng dụng/trò chơi đã bị khóa. Hết thời gian nghỉ sẽ tự mở mạng lại ở Chế độ Trẻ em."
+                    "Mạng TV đã ngắt, âm thanh đã tắt và toàn bộ ứng dụng/trò chơi đã bị khóa. Có thể nhập PIN 8 số trên Remote TV hoặc ngay trên Điện thoại Phụ huynh để mở khóa."
                 },
                 style = MaterialTheme.typography.bodyLarge,
                 color = Color(0xFFCBD5E1),

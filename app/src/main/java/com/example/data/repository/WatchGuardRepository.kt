@@ -703,6 +703,7 @@ class WatchGuardRepository(
     }
 
     private suspend fun syncSecurityVaultLocked() {
+        if (!prefs.isUserUnlocked) return
         val dao = securityVaultDao ?: return
         val vault = runCatching { dao.getVault() }.getOrNull()
         if (vault != null) {
@@ -733,6 +734,7 @@ class WatchGuardRepository(
     }
 
     private suspend fun persistSecurityVaultToRoomLocked() {
+        if (!prefs.isUserUnlocked) return
         val dao = securityVaultDao ?: return
         runCatching {
             dao.upsertVault(

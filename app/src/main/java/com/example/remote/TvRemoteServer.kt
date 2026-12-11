@@ -16,6 +16,7 @@ import java.io.OutputStreamWriter
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
@@ -53,7 +54,12 @@ class TvRemoteServer(
         isRunning = true
         acceptJob = scope.launch {
             try {
-                val socket = runCatching { ServerSocket(DEFAULT_PORT) }.getOrElse { ServerSocket(0) }
+                val socket = runCatching {
+                    ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(DEFAULT_PORT))
+                    }
+                }.getOrElse { ServerSocket(0) }
                 serverSocket = socket
                 listeningPort = socket.localPort
                 registerNsdService(listeningPort)
@@ -88,9 +94,10 @@ class TvRemoteServer(
         udpJob?.cancel()
         udpJob = scope.launch {
             try {
-                val sock = DatagramSocket(DISCOVERY_PORT).apply {
+                val sock = DatagramSocket(null).apply {
                     reuseAddress = true
                     broadcast = true
+                    bind(InetSocketAddress(DISCOVERY_PORT))
                 }
                 udpSocket = sock
                 val buffer = ByteArray(256)
@@ -239,6 +246,17 @@ class TvRemoteServer(
         val isValidPairedCaller = repository.isValidPairToken(pairToken)
         val authorizedByPairToken = !repository.guardState.value.requirePinForPairedPhone && isValidPairedCaller
 
+        val requiresPinCheck = when (action) {
+            RemoteCommandAction.RESET_PIN -> false
+            RemoteCommandAction.POWER_OFF_TV -> false
+            RemoteCommandAction.VERIFY_PIN_ONLY -> true
+            RemoteCommandAction.SET_REQUIRE_PIN_FOR_PHONE -> {
+                val wantEnabled = json.optBoolean("enabled", true)
+                !wantEnabled || !authorizedByPairToken || pin.isNotEmpty()
+            }
+            else -> !authorizedByPairToken || pin.isNotEmpty()
+        }
+
         if (action == RemoteCommandAction.RESET_PIN) {
             if (!isValidPairedCaller) {
                 return 401 to errorJson("Chỉ điện thoại đã ghép nối QR/6 số với TV mới được đặt lại mã PIN")
@@ -246,7 +264,7 @@ class TvRemoteServer(
             if (!PinCryptoHelper.isValidPinFormat(pin)) {
                 return 400 to errorJson("Mã PIN mới phải gồm đúng 8 chữ số")
             }
-        } else if (action != RemoteCommandAction.POWER_OFF_TV && !authorizedByPairToken) {
+        } else if (requiresPinCheck) {
             when (val verify = repository.verifyPin(pin)) {
                 is PinVerifyResult.Success -> Unit
                 is PinVerifyResult.Cooldown -> return 429 to errorJson("Đang tạm khóa ${verify.secondsRemaining}s do nhập sai PIN")
@@ -305,6 +323,18 @@ class TvRemoteServer(
                     return 400 to errorJson("Không thể lưu mã PIN mới lên TV")
                 }
                 "Đã đặt lại mã PIN 8 số mới cho TV thành công"
+            }
+            RemoteCommandAction.VERIFY_PIN_ONLY -> {
+                "Mã PIN 8 số chính xác! Đã đối chiếu khớp với TV."
+            }
+            RemoteCommandAction.SET_REQUIRE_PIN_FOR_PHONE -> {
+                val wantEnabled = json.optBoolean("enabled", true)
+                repository.setRequirePinForPairedPhone(wantEnabled)
+                if (wantEnabled) {
+                    "Đã bật: Điện thoại phải nhập PIN 8 số khi đổi chế độ TV"
+                } else {
+                    "Đã tắt: Điện thoại đã ghép nối đổi chế độ 1 chạm"
+                }
             }
         }
 
@@ -418,15 +448,45 @@ class TvRemoteServer(
         const val SERVICE_TYPE = "_kidshield._tcp."
 
         fun getLocalIpv4Address(): String? {
+            return getLanIpv4Addresses().firstOrNull()
+        }
+
+        fun getLanIpv4Addresses(): List<String> {
             return try {
-                NetworkInterface.getNetworkInterfaces()?.toList()
-                    ?.flatMap { it.inetAddresses.toList() }
-                    ?.firstOrNull { addr ->
-                        !addr.isLoopbackAddress && addr is Inet4Address
+                val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                val candidates = mutableListOf<Pair<Int, String>>()
+                for (iface in interfaces) {
+                    val isUp = runCatching { iface.isUp && !iface.isLoopback && !iface.isPointToPoint }.getOrDefault(false)
+                    if (!isUp) continue
+                    val name = iface.name.orEmpty().lowercase()
+                    if (name.startsWith("tun") ||
+                        name.startsWith("tap") ||
+                        name.startsWith("ppp") ||
+                        name.startsWith("rmnet") ||
+                        name.startsWith("ccmni") ||
+                        name.startsWith("p2p") ||
+                        name.startsWith("dummy") ||
+                        name.startsWith("v4-rmnet")
+                    ) {
+                        continue
                     }
-                    ?.hostAddress
+                    val priority = when {
+                        name.startsWith("wlan") || name.startsWith("eth") || name.startsWith("en") -> 0
+                        name.startsWith("ap") || name.startsWith("swlan") -> 1
+                        else -> 2
+                    }
+                    for (addr in iface.inetAddresses.toList()) {
+                        if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                            val ip = addr.hostAddress ?: continue
+                            if (ip.startsWith("10.88.")) continue
+                            val sitePriority = if (addr.isSiteLocalAddress) priority else priority + 10
+                            candidates.add(sitePriority to ip)
+                        }
+                    }
+                }
+                candidates.sortedBy { it.first }.map { it.second }.distinct()
             } catch (_: Exception) {
-                null
+                emptyList()
             }
         }
     }

@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -98,6 +99,10 @@ fun EncryptedPinDialog(
     var stealthMode by remember(state.isVisible, showStealthToggle) {
         mutableStateOf(false)
     }
+    val allowShowDigitsOnPhone = !isTvDevice
+    var showDigitsOnPhone by remember(state.isVisible, state.step) {
+        mutableStateOf(false)
+    }
     val titleRes = when (state.step) {
         PinStep.SETUP_NEW -> R.string.pin_setup_title
         PinStep.CONFIRM_NEW -> R.string.pin_confirm_title
@@ -108,6 +113,16 @@ fun EncryptedPinDialog(
             "Đặt lại mã PIN 8 số cho TV"
         state.action == PinAction.REMOTE_RESET_PIN && state.step == PinStep.CONFIRM_NEW ->
             "Xác nhận mã PIN mới cho TV"
+        state.action == PinAction.REMOTE_VERIFY_PIN ->
+            "Kiểm tra mã PIN 8 số trên TV"
+        state.action == PinAction.REMOTE_DISABLE_PIN_REQUIREMENT ->
+            "Tắt yêu cầu PIN trên Điện thoại"
+        state.step == PinStep.ENTER_CURRENT && state.action == PinAction.REMOTE_SWITCH_FAMILY ->
+            "Nhập PIN → Mở Chế độ Gia đình"
+        state.step == PinStep.ENTER_CURRENT && state.action == PinAction.REMOTE_SWITCH_KIDS ->
+            "Nhập PIN → Chế độ Trẻ em"
+        state.step == PinStep.ENTER_CURRENT && state.action == PinAction.REMOTE_GRANT_1H ->
+            "Nhập PIN → Cấp thêm phiên mới"
         state.step == PinStep.ENTER_CURRENT && state.action == PinAction.REMOTE_WAKE_TV ->
             "Xác nhận PIN để Mở lại TV"
         state.step == PinStep.ENTER_CURRENT && state.action == PinAction.VERIFY_WAKE_LOCAL_TV ->
@@ -118,10 +133,18 @@ fun EncryptedPinDialog(
         PinStep.SETUP_NEW, PinStep.CONFIRM_NEW -> R.string.pin_setup_subtitle
         PinStep.ENTER_CURRENT -> R.string.pin_verify_subtitle
     }
-    val subtitleText = if (state.action == PinAction.REMOTE_RESET_PIN) {
-        "Nhập 8 chữ số mới để cập nhật trực tiếp xuống Xiaomi Google TV đã ghép nối."
-    } else {
-        stringResource(subtitleRes)
+    val subtitleText = when (state.action) {
+        PinAction.REMOTE_RESET_PIN ->
+            "Nhập 8 chữ số mới để cập nhật trực tiếp xuống Xiaomi Google TV đã ghép nối."
+        PinAction.REMOTE_VERIFY_PIN ->
+            "Nhập mã PIN 8 số để đối chiếu trực tiếp với Xiaomi Google TV xem có khớp không."
+        PinAction.REMOTE_DISABLE_PIN_REQUIREMENT ->
+            "Nhập mã PIN 8 số của TV để cho phép Điện thoại đổi chế độ 1 chạm."
+        PinAction.REMOTE_SWITCH_FAMILY,
+        PinAction.REMOTE_SWITCH_KIDS,
+        PinAction.REMOTE_GRANT_1H ->
+            "Nhập đúng mã PIN 8 số đang lưu trên Xiaomi Google TV để chuyển chế độ ngay từ Điện thoại."
+        else -> stringResource(subtitleRes)
     }
 
     LaunchedEffect(state.isVisible, state.step) {
@@ -240,6 +263,34 @@ fun EncryptedPinDialog(
                                     )
                                 }
                             }
+                        } else if (allowShowDigitsOnPhone) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = if (showDigitsOnPhone) semantic.familyContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .height(44.dp)
+                                    .clip(RoundedCornerShape(22.dp))
+                                    .clickable { showDigitsOnPhone = !showDigitsOnPhone }
+                                    .testTag("pin_phone_show_digits_toggle")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (showDigitsOnPhone) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                                        contentDescription = if (showDigitsOnPhone) "Ẩn số" else "Hiện số",
+                                        tint = if (showDigitsOnPhone) semantic.family else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = if (showDigitsOnPhone) "Ẩn số" else "Hiện số",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = if (showDigitsOnPhone) semantic.family else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
                         }
 
                         IconButton(
@@ -312,12 +363,20 @@ fun EncryptedPinDialog(
                             contentAlignment = Alignment.Center
                         ) {
                             if (isFilled) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(10.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.onPrimary)
-                                )
+                                if (allowShowDigitsOnPhone && showDigitsOnPhone) {
+                                    Text(
+                                        text = state.enteredInput[index].toString(),
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.onPrimary)
+                                    )
+                                }
                             }
                         }
                     }
@@ -361,7 +420,7 @@ fun EncryptedPinDialog(
                             modifier = Modifier.size(14.dp)
                         )
                         Text(
-                            text = "Tự xáo trộn vị trí số sau mỗi lần bấm",
+                            text = "Đã xáo trộn ngẫu nhiên vị trí phím khi mở hộp thoại",
                             style = MaterialTheme.typography.labelSmall,
                             color = semantic.kidsSafe
                         )

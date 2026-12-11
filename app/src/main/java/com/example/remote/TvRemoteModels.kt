@@ -10,7 +10,9 @@ enum class RemoteCommandAction {
     TOGGLE_PAUSE,
     POWER_OFF_TV,
     WAKE_TV,
-    RESET_PIN
+    RESET_PIN,
+    VERIFY_PIN_ONLY,
+    SET_REQUIRE_PIN_FOR_PHONE
 }
 
 data class DiscoveredTvDevice(

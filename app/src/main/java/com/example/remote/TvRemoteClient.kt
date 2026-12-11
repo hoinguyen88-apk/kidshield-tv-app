@@ -3,6 +3,7 @@ package com.example.remote
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import com.example.data.model.DailyUsagePoint
 import com.example.data.model.LockReason
 import com.example.data.model.WatchMode
@@ -13,10 +14,12 @@ import java.io.OutputStreamWriter
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
+import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -27,24 +30,76 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 class TvRemoteClient(private val context: Context) {
 
-    fun discoverTvsCombined(): Flow<List<DiscoveredTvDevice>> = callbackFlow {
+    fun discoverTvsCombined(
+        preferredHost: String? = null,
+        preferredPort: Int = TvRemoteServer.DEFAULT_PORT,
+        onInitialSweepDone: (() -> Unit)? = null
+    ): Flow<List<DiscoveredTvDevice>> = callbackFlow {
         val manager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
+        val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val multicastLock = runCatching {
+            wifiManager?.createMulticastLock("kidshield_tv_discovery")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.getOrNull()
+
         val discovered = linkedMapOf<String, DiscoveredTvDevice>()
         val mapMutex = Mutex()
+        val resolveMutex = Mutex()
 
         suspend fun addOrUpdateDevice(device: DiscoveredTvDevice) {
             mapMutex.withLock {
                 discovered["${device.host}:${device.port}"] = device
                 trySend(discovered.values.toList())
+            }
+        }
+
+        suspend fun resolveServiceSerialized(serviceInfo: NsdServiceInfo): DiscoveredTvDevice? {
+            if (manager == null) return null
+            return resolveMutex.withLock {
+                withTimeoutOrNull(2000L) {
+                    suspendCancellableCoroutine { cont ->
+                        try {
+                            @Suppress("DEPRECATION")
+                            manager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                                override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                                    if (cont.isActive) cont.resume(null)
+                                }
+
+                                override fun onServiceResolved(info: NsdServiceInfo) {
+                                    val resolvedInet = info.host
+                                    val host = resolvedInet?.hostAddress
+                                    val isIpv4 = resolvedInet is Inet4Address || (!host.isNullOrBlank() && !host.contains(':'))
+                                    val resolved = if (isIpv4 && !host.isNullOrBlank()) {
+                                        DiscoveredTvDevice(
+                                            serviceName = info.serviceName,
+                                            host = host,
+                                            port = info.port,
+                                            deviceLabel = info.serviceName
+                                        )
+                                    } else {
+                                        null
+                                    }
+                                    if (cont.isActive) cont.resume(resolved)
+                                }
+                            })
+                        } catch (_: Exception) {
+                            if (cont.isActive) cont.resume(null)
+                        }
+                    }
+                }
             }
         }
 
@@ -54,22 +109,10 @@ class TvRemoteClient(private val context: Context) {
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
                 if (!serviceInfo.serviceType.contains("_kidshield")) return
-                try {
-                    @Suppress("DEPRECATION")
-                    manager?.resolveService(serviceInfo, object : NsdManager.ResolveListener {
-                        override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = Unit
-                        override fun onServiceResolved(info: NsdServiceInfo) {
-                            val host = info.host?.hostAddress ?: return
-                            val device = DiscoveredTvDevice(
-                                serviceName = info.serviceName,
-                                host = host,
-                                port = info.port,
-                                deviceLabel = info.serviceName
-                            )
-                            launch { addOrUpdateDevice(device) }
-                        }
-                    })
-                } catch (_: Exception) {
+                launch(Dispatchers.IO) {
+                    resolveServiceSerialized(serviceInfo)?.let { device ->
+                        addOrUpdateDevice(device)
+                    }
                 }
             }
 
@@ -97,74 +140,143 @@ class TvRemoteClient(private val context: Context) {
             }
         }
 
-        // 2. Gentle UDP LAN Broadcast Discovery (fast <200ms without flooding home router)
-        val udpJob = launch(Dispatchers.IO) {
+        // 2. Active Discovery Sweep:
+        //    (a) Saved/preferred TV IP probe
+        //    (b) Fast UDP LAN broadcast across all LAN subnets
+        //    (c) Gentle /24 LAN TCP port-8745 fallback (works even when routers block UDP/mDNS)
+        val sweepJob = launch(Dispatchers.IO) {
             try {
-                DatagramSocket().use { sock ->
-                    sock.broadcast = true
-                    sock.soTimeout = 600
-                    val magicBytes = TvRemoteServer.DISCOVERY_MAGIC.toByteArray(Charsets.UTF_8)
-                    val targets = buildBroadcastTargets()
-
-                    repeat(2) { attempt ->
-                        if (!isActive) return@repeat
-                        if (attempt > 0) delay(700L)
-                        targets.forEach { targetAddr ->
-                            runCatching {
-                                sock.send(
-                                    DatagramPacket(
-                                        magicBytes,
-                                        magicBytes.size,
-                                        targetAddr,
-                                        TvRemoteServer.DISCOVERY_PORT
-                                    )
+                val cleanPreferred = preferredHost?.trim().orEmpty()
+                if (cleanPreferred.isNotBlank()) {
+                    launch {
+                        fetchStatus(cleanPreferred, preferredPort, timeoutMs = 1200).onSuccess { status ->
+                            addOrUpdateDevice(
+                                DiscoveredTvDevice(
+                                    serviceName = status.deviceName,
+                                    host = cleanPreferred,
+                                    port = preferredPort,
+                                    deviceLabel = status.deviceName
                                 )
-                            }
+                            )
                         }
+                    }
+                }
 
-                        val deadline = System.currentTimeMillis() + 600L
-                        val recvBuf = ByteArray(512)
-                        while (isActive && System.currentTimeMillis() < deadline) {
-                            val pkt = DatagramPacket(recvBuf, recvBuf.size)
-                            try {
-                                sock.receive(pkt)
-                                val text = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
-                                val json = JSONObject(text)
-                                if (json.optString("app") == "KidShieldTV") {
-                                    val host = pkt.address?.hostAddress ?: continue
-                                    val port = json.optInt("port", TvRemoteServer.DEFAULT_PORT)
-                                    val label = json.optString("deviceName", "Xiaomi Google TV")
-                                    addOrUpdateDevice(
-                                        DiscoveredTvDevice(
-                                            serviceName = label,
-                                            host = host,
-                                            port = port,
-                                            deviceLabel = label
+                // UDP Broadcast burst
+                runCatching {
+                    DatagramSocket().use { sock ->
+                        sock.broadcast = true
+                        sock.soTimeout = 500
+                        val magicBytes = TvRemoteServer.DISCOVERY_MAGIC.toByteArray(Charsets.UTF_8)
+                        val targets = buildBroadcastTargets()
+
+                        repeat(2) { attempt ->
+                            if (!isActive) return@repeat
+                            if (attempt > 0) delay(300L)
+                            targets.forEach { targetAddr ->
+                                runCatching {
+                                    sock.send(
+                                        DatagramPacket(
+                                            magicBytes,
+                                            magicBytes.size,
+                                            targetAddr,
+                                            TvRemoteServer.DISCOVERY_PORT
                                         )
                                     )
                                 }
-                            } catch (_: Exception) {
-                                break
+                            }
+
+                            val deadline = System.currentTimeMillis() + 450L
+                            val recvBuf = ByteArray(512)
+                            while (isActive && System.currentTimeMillis() < deadline) {
+                                val pkt = DatagramPacket(recvBuf, recvBuf.size)
+                                try {
+                                    sock.receive(pkt)
+                                    val text = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                                    val json = JSONObject(text)
+                                    if (json.optString("app") == "KidShieldTV") {
+                                        val host = pkt.address?.hostAddress ?: continue
+                                        val port = json.optInt("port", TvRemoteServer.DEFAULT_PORT)
+                                        val label = json.optString("deviceName", "Xiaomi Google TV")
+                                        addOrUpdateDevice(
+                                            DiscoveredTvDevice(
+                                                serviceName = label,
+                                                host = host,
+                                                port = port,
+                                                deviceLabel = label
+                                            )
+                                        )
+                                    }
+                                } catch (_: Exception) {
+                                    break
+                                }
                             }
                         }
                     }
                 }
-            } catch (_: Exception) {
+
+                // /24 LAN TCP Port-8745 fallback if UDP/mDNS didn't find any TV yet (or to find additional TVs)
+                val lanIps = TvRemoteServer.getLanIpv4Addresses()
+                val prefixes = lanIps.mapNotNull { ip ->
+                    val prefix = ip.substringBeforeLast('.', "")
+                    if (prefix.isNotEmpty()) "$prefix." else null
+                }.distinct()
+
+                for (prefix in prefixes) {
+                    if (!isActive) break
+                    val hasFoundOnPrefix = mapMutex.withLock {
+                        discovered.values.any { it.host.startsWith(prefix) }
+                    }
+                    if (hasFoundOnPrefix) continue
+
+                    val semaphore = Semaphore(20)
+                    coroutineScope {
+                        (1..254).map { octet ->
+                            async {
+                                if (!isActive) return@async
+                                val candidateIp = "$prefix$octet"
+                                if (candidateIp in lanIps) return@async
+                                semaphore.withPermit {
+                                    if (probePortOpen(candidateIp, TvRemoteServer.DEFAULT_PORT, timeoutMs = 320)) {
+                                        fetchStatus(candidateIp, TvRemoteServer.DEFAULT_PORT, timeoutMs = 1500)
+                                            .onSuccess { status ->
+                                                addOrUpdateDevice(
+                                                    DiscoveredTvDevice(
+                                                        serviceName = status.deviceName,
+                                                        host = candidateIp,
+                                                        port = TvRemoteServer.DEFAULT_PORT,
+                                                        deviceLabel = status.deviceName
+                                                    )
+                                                )
+                                            }
+                                    }
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                }
+            } finally {
+                onInitialSweepDone?.invoke()
             }
         }
 
         awaitClose {
-            udpJob.cancel()
+            sweepJob.cancel()
             if (manager != null) {
                 runCatching { manager.stopServiceDiscovery(discoveryListener) }
+            }
+            runCatching {
+                if (multicastLock?.isHeld == true) {
+                    multicastLock.release()
+                }
             }
         }
     }
 
-    private fun probePortOpen(ip: String, port: Int): Boolean {
+    private fun probePortOpen(ip: String, port: Int, timeoutMs: Int = 260): Boolean {
         return try {
             Socket().use { socket ->
-                socket.connect(InetSocketAddress(ip, port), 320)
+                socket.connect(InetSocketAddress(ip, port), timeoutMs)
                 true
             }
         } catch (_: Exception) {
@@ -175,10 +287,11 @@ class TvRemoteClient(private val context: Context) {
     private fun buildBroadcastTargets(): List<InetAddress> {
         val list = mutableListOf<InetAddress>()
         runCatching { list.add(InetAddress.getByName("255.255.255.255")) }
-        val localIp = TvRemoteServer.getLocalIpv4Address()
-        if (!localIp.isNullOrBlank() && localIp.count { it == '.' } == 3) {
-            val subnetBroadcast = localIp.substringBeforeLast('.') + ".255"
-            runCatching { list.add(InetAddress.getByName(subnetBroadcast)) }
+        TvRemoteServer.getLanIpv4Addresses().forEach { localIp ->
+            if (localIp.count { it == '.' } == 3) {
+                val subnetBroadcast = localIp.substringBeforeLast('.') + ".255"
+                runCatching { list.add(InetAddress.getByName(subnetBroadcast)) }
+            }
         }
         return list.distinct()
     }
@@ -282,19 +395,23 @@ class TvRemoteClient(private val context: Context) {
         } catch (_: Exception) {
         }
 
-        // 2. Throttled /24 LAN fallback probing /api/pair gently (max 8 sockets so router won't throttle)
-        val localIp = TvRemoteServer.getLocalIpv4Address()
-        val prefix = localIp?.substringBeforeLast('.', "").orEmpty()
-        if (prefix.isNotEmpty()) {
-            val semaphore = Semaphore(8)
+        // 2. Throttled /24 LAN fallback probing /api/pair gently across LAN subnets
+        val lanIps = TvRemoteServer.getLanIpv4Addresses()
+        val prefixes = lanIps.mapNotNull { ip ->
+            val p = ip.substringBeforeLast('.', "")
+            if (p.isNotEmpty()) "$p." else null
+        }.distinct()
+        for (prefix in prefixes) {
+            val semaphore = Semaphore(12)
             var matchedStatus: RemoteTvStatus? = null
             coroutineScope {
                 (1..254).map { octet ->
                     async {
                         if (matchedStatus != null) return@async
-                        val candidateIp = "$prefix.$octet"
+                        val candidateIp = "$prefix$octet"
+                        if (candidateIp in lanIps) return@async
                         semaphore.withPermit {
-                            if (matchedStatus == null && probePortOpen(candidateIp, TvRemoteServer.DEFAULT_PORT)) {
+                            if (matchedStatus == null && probePortOpen(candidateIp, TvRemoteServer.DEFAULT_PORT, timeoutMs = 260)) {
                                 pairWithHostAndCode(candidateIp, TvRemoteServer.DEFAULT_PORT, cleanCode)
                                     .onSuccess { status -> matchedStatus = status }
                             }
@@ -308,12 +425,12 @@ class TvRemoteClient(private val context: Context) {
         Result.failure(IllegalStateException("Không tìm thấy Xiaomi TV có mã $cleanCode trên Wi-Fi hiện tại"))
     }
 
-    suspend fun fetchStatus(host: String, port: Int): Result<RemoteTvStatus> = withContext(Dispatchers.IO) {
+    suspend fun fetchStatus(host: String, port: Int, timeoutMs: Int = 2500): Result<RemoteTvStatus> = withContext(Dispatchers.IO) {
         runCatching {
             val conn = (URL("http://$host:$port/api/status").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 2500
-                readTimeout = 2500
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
             }
             try {
                 val code = conn.responseCode
@@ -394,7 +511,8 @@ class TvRemoteClient(private val context: Context) {
         port: Int,
         pin: String,
         action: RemoteCommandAction,
-        pairToken: String = ""
+        pairToken: String = "",
+        enabled: Boolean? = null
     ): RemoteCommandResult = withContext(Dispatchers.IO) {
         try {
             val conn = (URL("http://$host:$port/api/command").openConnection() as HttpURLConnection).apply {
@@ -409,6 +527,9 @@ class TvRemoteClient(private val context: Context) {
                     put("pin", pin)
                     if (pairToken.isNotBlank()) {
                         put("pairToken", pairToken)
+                    }
+                    if (enabled != null) {
+                        put("enabled", enabled)
                     }
                     put("action", action.name)
                 }.toString()

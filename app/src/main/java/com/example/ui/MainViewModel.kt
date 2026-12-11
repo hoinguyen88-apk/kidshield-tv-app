@@ -40,7 +40,9 @@ enum class PinAction {
     REMOTE_TOGGLE_PAUSE,
     REMOTE_FETCH_REPORT,
     REMOTE_WAKE_TV,
-    REMOTE_RESET_PIN
+    REMOTE_RESET_PIN,
+    REMOTE_VERIFY_PIN,
+    REMOTE_DISABLE_PIN_REQUIREMENT
 }
 
 enum class PinStep {
@@ -119,6 +121,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var autoConnectSuppressed: Boolean = false
     private var lastTvKeyAcceptedMs: Long = 0L
 
+    init {
+        viewModelScope.launch {
+            guardState.collect { state ->
+                val modal = _pinModalState.value
+                if (state.isTvDevice &&
+                    modal.isVisible &&
+                    !modal.isRemoteVerification &&
+                    (modal.action == PinAction.VERIFY_TO_FAMILY || modal.action == PinAction.VERIFY_WAKE_LOCAL_TV) &&
+                    !state.isKidsLockedOut &&
+                    !state.isTvStandbyBlackout
+                ) {
+                    _pinModalState.value = PinModalState(isVisible = false)
+                }
+            }
+        }
+    }
+
     fun selectReportDay(index: Int) {
         _selectedDayIndex.value = index.coerceIn(0, 6)
     }
@@ -159,7 +178,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_phoneRemoteState.value.manualHost.isBlank()) {
             _phoneRemoteState.update { it.copy(manualHost = remoteClient.getLocalSubnetPrefix()) }
         }
-        _phoneRemoteState.update { it.copy(isScanning = true) }
+        _phoneRemoteState.update {
+            it.copy(
+                isScanning = true,
+                connectionError = if (forceAutoConnect) null else it.connectionError
+            )
+        }
 
         var connectAttemptJob: Job? = null
         if (!autoConnectSuppressed &&
@@ -171,11 +195,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         discoveryJob = viewModelScope.launch {
-            launch {
-                delay(2500L)
+            val timeoutGuard = launch {
+                delay(8000L)
                 _phoneRemoteState.update { it.copy(isScanning = false) }
             }
-            remoteClient.discoverTvsCombined().collect { devices ->
+            remoteClient.discoverTvsCombined(
+                preferredHost = savedHost,
+                preferredPort = savedPort,
+                onInitialSweepDone = {
+                    timeoutGuard.cancel()
+                    _phoneRemoteState.update { it.copy(isScanning = false) }
+                }
+            ).collect { devices ->
                 _phoneRemoteState.update { it.copy(discoveredTvs = devices) }
                 if (!autoConnectSuppressed &&
                     devices.size == 1 &&
@@ -401,7 +432,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun requestPinAction(action: PinAction) {
+    fun requestPinAction(action: PinAction, forcePinPrompt: Boolean = false) {
         val isRemoteAction = action in setOf(
             PinAction.REMOTE_SWITCH_FAMILY,
             PinAction.REMOTE_SWITCH_KIDS,
@@ -409,7 +440,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             PinAction.REMOTE_TOGGLE_PAUSE,
             PinAction.REMOTE_FETCH_REPORT,
             PinAction.REMOTE_WAKE_TV,
-            PinAction.REMOTE_RESET_PIN
+            PinAction.REMOTE_RESET_PIN,
+            PinAction.REMOTE_VERIFY_PIN,
+            PinAction.REMOTE_DISABLE_PIN_REQUIREMENT
         )
         if (isRemoteAction) {
             val remote = _phoneRemoteState.value
@@ -429,6 +462,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 openPinDialog(action = action, isRemoteAction = true)
                 return
             }
+            if (forcePinPrompt ||
+                action == PinAction.REMOTE_VERIFY_PIN ||
+                action == PinAction.REMOTE_DISABLE_PIN_REQUIREMENT
+            ) {
+                if (remote.remoteStatus?.isPinConfigured == false) {
+                    val msg = "TV chưa thiết lập mã PIN 8 số — hãy bấm 'Tạo PIN 8 số' trước."
+                    _phoneRemoteState.update { it.copy(connectionError = msg) }
+                    _statusBannerMessage.value = msg
+                    return
+                }
+                openPinDialog(action = action, isRemoteAction = true)
+                return
+            }
             val requiresPin = remote.remoteStatus?.requirePinForPairedPhone ?: false
             if (!requiresPin && remote.connectedPairToken.isNotBlank()) {
                 viewModelScope.launch {
@@ -438,6 +484,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         openPinDialog(action = action, isRemoteAction = isRemoteAction)
+    }
+
+    fun setRemoteRequirePinForPairedPhone(enabled: Boolean) {
+        val remote = _phoneRemoteState.value
+        val host = remote.connectedHost ?: run {
+            _statusBannerMessage.value = "Chưa kết nối tới TV"
+            return
+        }
+        if (!enabled) {
+            // Disabling PIN requirement from Phone always verifies current 8-digit TV PIN
+            requestPinAction(PinAction.REMOTE_DISABLE_PIN_REQUIREMENT, forcePinPrompt = true)
+            return
+        }
+        val token = remote.connectedPairToken
+        if (token.isNotBlank() && !(remote.remoteStatus?.requirePinForPairedPhone ?: false)) {
+            viewModelScope.launch {
+                _phoneRemoteState.update { it.copy(isConnecting = true, connectionError = null) }
+                when (
+                    val result = remoteClient.sendCommand(
+                        host = host,
+                        port = remote.connectedPort,
+                        pin = "",
+                        action = RemoteCommandAction.SET_REQUIRE_PIN_FOR_PHONE,
+                        pairToken = token,
+                        enabled = true
+                    )
+                ) {
+                    is RemoteCommandResult.Success -> {
+                        _phoneRemoteState.update { current ->
+                            current.copy(
+                                isConnecting = false,
+                                remoteStatus = result.updatedStatus ?: current.remoteStatus,
+                                connectionError = null
+                            )
+                        }
+                        _statusBannerMessage.value = result.message
+                    }
+                    is RemoteCommandResult.Failure -> {
+                        _phoneRemoteState.update { it.copy(isConnecting = false, connectionError = result.message) }
+                    }
+                }
+            }
+        } else {
+            // Already ON or no pairToken
+            _statusBannerMessage.value = "Đã bật yêu cầu PIN 8 số khi đổi chế độ từ Điện thoại"
+        }
     }
 
     private suspend fun executeRemoteWithTokenOrFallbackToPin(action: PinAction) {
@@ -557,15 +649,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val nextInput = state.enteredInput + digit.toString()
         val digest = PinCryptoHelper.computeMaskedVisualDigest(nextInput, state.sessionNonce)
+        // Keep keypad positions stable within a single 8-digit entry so TV D-Pad users don't mis-press
         _pinModalState.update {
             it.copy(
                 enteredInput = nextInput,
                 maskedDigestPreview = digest,
-                shuffledDigits = if (nextInput.length < PinCryptoHelper.PIN_LENGTH) {
-                    nextKeypadDigits(it.isKeypadShuffled)
-                } else {
-                    it.shuffledDigits
-                },
                 errorMessage = null
             )
         }
@@ -788,7 +876,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         enteredInput = "",
                         maskedDigestPreview = PinCryptoHelper.computeMaskedVisualDigest("", nonce),
-                        shuffledDigits = nextKeypadDigits(),
+                        shuffledDigits = nextKeypadDigits(it.isKeypadShuffled),
                         errorMessage = err.localizedMessage ?: "Sai mã PIN 8 số",
                         sessionNonce = nonce
                     )
@@ -798,8 +886,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val cmdAction = mapPinActionToRemoteCommand(action) ?: return
+        val enabledArg = if (action == PinAction.REMOTE_DISABLE_PIN_REQUIREMENT) false else null
 
-        when (val result = remoteClient.sendCommand(host, port, pin, cmdAction, remote.connectedPairToken)) {
+        when (
+            val result = remoteClient.sendCommand(
+                host = host,
+                port = port,
+                pin = pin,
+                action = cmdAction,
+                pairToken = remote.connectedPairToken,
+                enabled = enabledArg
+            )
+        ) {
             is RemoteCommandResult.Success -> {
                 _pinModalState.value = PinModalState(isVisible = false)
                 result.updatedStatus?.let { updated ->
@@ -813,7 +911,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         enteredInput = "",
                         maskedDigestPreview = PinCryptoHelper.computeMaskedVisualDigest("", nonce),
-                        shuffledDigits = nextKeypadDigits(),
+                        shuffledDigits = nextKeypadDigits(it.isKeypadShuffled),
                         errorMessage = result.message,
                         sessionNonce = nonce
                     )
@@ -829,6 +927,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             PinAction.REMOTE_GRANT_1H -> RemoteCommandAction.GRANT_1H
             PinAction.REMOTE_TOGGLE_PAUSE -> RemoteCommandAction.TOGGLE_PAUSE
             PinAction.REMOTE_WAKE_TV -> RemoteCommandAction.WAKE_TV
+            PinAction.REMOTE_VERIFY_PIN -> RemoteCommandAction.VERIFY_PIN_ONLY
+            PinAction.REMOTE_DISABLE_PIN_REQUIREMENT -> RemoteCommandAction.SET_REQUIRE_PIN_FOR_PHONE
             else -> null
         }
     }

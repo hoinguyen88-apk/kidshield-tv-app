@@ -256,4 +256,39 @@ class KidShieldSecurityTest {
         assertEquals("Đặt lại từ Điện thoại", repo.guardState.value.lastPinChangedSource)
         assertEquals(com.example.data.model.PinVerifyResult.Success, repo.verifyPin("87654321"))
     }
+
+    @Test
+    fun `pin credentials scrub legacy runtime prefs and survive security pref wipe via atomic backup`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val storageContext = context.createDeviceProtectedStorageContext()
+        val runtimePrefs = storageContext.getSharedPreferences("kidshield_guard_prefs", Context.MODE_PRIVATE)
+        runtimePrefs.edit()
+            .putString("pin_hash", "stale_legacy_hash")
+            .putString("pin_salt", "stale_legacy_salt")
+            .commit()
+
+        val prefs = GuardPreferences(context, forceTvDeviceForTest = true)
+        val repo = WatchGuardRepository(context, prefs, FakeWatchDao())
+        assertTrue(repo.setupPin("24681357", source = "Thiết lập từ Điện thoại"))
+
+        // Legacy runtime prefs must no longer retain old pin_hash/pin_salt
+        assertFalse(runtimePrefs.contains("pin_hash"))
+        assertFalse(runtimePrefs.contains("pin_salt"))
+
+        // Subsequent non-PIN preference updates must not erase the backed-up PIN
+        prefs.activeMode = WatchMode.FAMILY
+        prefs.watchLimitMinutes = 45
+
+        // Simulate security prefs cache loss and ensure atomic backup restores exact PIN
+        storageContext.getSharedPreferences("kidshield_security_vault_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
+
+        val restoredPrefs = GuardPreferences(context, forceTvDeviceForTest = true)
+        val restoredRepo = WatchGuardRepository(context, restoredPrefs, FakeWatchDao())
+        assertTrue(restoredPrefs.isPinConfigured)
+        assertEquals(com.example.data.model.PinVerifyResult.Success, restoredRepo.verifyPin("24681357"))
+        assertTrue(restoredRepo.verifyPin("11112222") is com.example.data.model.PinVerifyResult.WrongPin)
+    }
 }

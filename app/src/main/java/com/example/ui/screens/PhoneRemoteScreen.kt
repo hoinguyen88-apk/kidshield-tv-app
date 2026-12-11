@@ -66,6 +66,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -125,6 +126,10 @@ fun PhoneRemoteScreen(
     onRemotePowerOffTv: () -> Unit,
     onRemoteWakeTv: () -> Unit,
     onRemoteResetPin: () -> Unit,
+    onRemoteUnlockFamilyWithPin: () -> Unit = {},
+    onRemoteGrantHourWithPin: () -> Unit = {},
+    onRemoteVerifyPin: () -> Unit = {},
+    onToggleRemoteRequirePin: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     DisposableEffect(Unit) {
@@ -535,6 +540,120 @@ fun PhoneRemoteScreen(
                             }
                         }
                     }
+
+                    if (connectedStatus.isKidsLockedOut || isRemotePoweredOff) {
+                        val isCurfewLock = connectedStatus.lockReason == LockReason.BEDTIME_CURFEW
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    width = 1.5.dp,
+                                    color = semantic.warning.copy(alpha = 0.7f),
+                                    shape = MaterialTheme.shapes.medium
+                                )
+                                .testTag("remote_lockout_pin_unlock_card"),
+                            shape = MaterialTheme.shapes.medium,
+                            color = semantic.warningContainer.copy(alpha = 0.45f)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Pin,
+                                        contentDescription = null,
+                                        tint = semantic.warning,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Text(
+                                        text = "TV đang khóa màn hình — Nhập PIN 8 số trên Điện thoại",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = Color.White
+                                    )
+                                }
+                                Text(
+                                    text = if (!connectedStatus.isPinConfigured) {
+                                        "TV chưa thiết lập mã PIN 8 số. Hãy tạo PIN ngay từ điện thoại để mở khóa & quản lý TV:"
+                                    } else if (isCurfewLock) {
+                                        "Đang trong khung giờ ngủ 21:00–06:00. Không cần dùng Remote TV — nhập PIN trên điện thoại để mở Chế độ Gia đình:"
+                                    } else {
+                                        "Không cần dùng Remote TV — nhập mã PIN 8 số ngay trên điện thoại để mở TV & xem tiếp:"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFFE2E8F0)
+                                )
+                                if (!connectedStatus.isPinConfigured) {
+                                    val canSetupPinNow = remoteState.connectedPairToken.isNotBlank()
+                                    Button(
+                                        onClick = {
+                                            if (canSetupPinNow) {
+                                                startResetPinWithPhoneAuth()
+                                            } else {
+                                                showQuickPairForPinDialog = true
+                                            }
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = semantic.warning,
+                                            contentColor = Color(0xFF0A0F2C)
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("remote_lockout_setup_pin_button")
+                                    ) {
+                                        Icon(Icons.Default.LockReset, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = if (canSetupPinNow) "Tạo mã PIN 8 số ngay" else "Ghép QR / 6 số để tạo PIN",
+                                            maxLines = 1
+                                        )
+                                    }
+                                } else {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Button(
+                                            onClick = onRemoteUnlockFamilyWithPin,
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = semantic.family,
+                                                contentColor = Color(0xFF0A0F2C)
+                                            ),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
+                                                .testTag("remote_pin_unlock_family_button")
+                                        ) {
+                                            Icon(Icons.Default.Pin, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(5.dp))
+                                            Text("PIN → Mở Gia đình", maxLines = 1)
+                                        }
+                                        if (!isCurfewLock) {
+                                            FilledTonalButton(
+                                                onClick = onRemoteGrantHourWithPin,
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .heightIn(min = 48.dp)
+                                                    .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
+                                                    .testTag("remote_pin_grant_hour_button")
+                                            ) {
+                                                Icon(Icons.Default.AddAlarm, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(modifier = Modifier.width(5.dp))
+                                                Text("PIN → Thêm ${connectedStatus.watchLimitMinutes}p", maxLines = 1)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else {
                     // Unpaired / Preview summary banner explicitly presenting Family Mode (unlimited) & Kids Mode
                     Surface(
@@ -554,28 +673,46 @@ fun PhoneRemoteScreen(
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 Text(
-                                    text = "Chế độ Gia đình • Không giới hạn (∞)",
+                                    text = if (remoteState.isConnecting) {
+                                        "Đang tự kết nối tới Xiaomi TV trên Wi-Fi nhà..."
+                                    } else {
+                                        "Chế độ Gia đình • Không giới hạn (∞)"
+                                    },
                                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                                     color = Color.White
                                 )
                                 Text(
-                                    text = "Cả nhà cùng xem tự do • Trẻ em: ${guardState.watchLimitMinutes}p/phiên, khóa 21:00",
+                                    text = if (remoteState.isConnecting) {
+                                        "Sau khi kết nối xong, bạn có thể nhập PIN 8 số mở khóa TV ngay tại đây"
+                                    } else {
+                                        "Cả nhà cùng xem tự do • Trẻ em: ${guardState.watchLimitMinutes}p/phiên, khóa 21:00"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Color(0xFFE2E8F0)
                                 )
                             }
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "∞",
-                                style = MaterialTheme.typography.headlineSmall,
-                                color = semantic.family
-                            )
+                            if (remoteState.isConnecting) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(22.dp),
+                                    strokeWidth = 2.5.dp,
+                                    color = semantic.family
+                                )
+                            } else {
+                                Text(
+                                    text = "∞",
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    color = semantic.family
+                                )
+                            }
                         }
                     }
                 }
 
                 val limitMinutes = liveStatus?.watchLimitMinutes ?: guardState.watchLimitMinutes
-                val kidsActive = isConnected && !isFamily
+                val kidsActive = isConnected && !isFamily &&
+                    (liveStatus?.isKidsLockedOut != true) &&
+                    (liveStatus?.isTvStandbyBlackout != true)
                 val familyActive = isConnected && isFamily
                 val glowTransition = rememberInfiniteTransition(label = "activeModeGlow")
                 val glowAlpha by glowTransition.animateFloat(
@@ -651,7 +788,7 @@ fun PhoneRemoteScreen(
                             )
                             Spacer(modifier = Modifier.width(5.dp))
                             Text(
-                                text = if (kidsActive) "Trẻ em (${limitMinutes}p)" else "Bật Trẻ em (${limitMinutes}p)",
+                                text = if (kidsActive) "Đang Trẻ em (${limitMinutes}p)" else "Bật Trẻ em (${limitMinutes}p)",
                                 maxLines = 1,
                                 fontWeight = if (kidsActive) FontWeight.Bold else FontWeight.Medium
                             )
@@ -900,10 +1037,11 @@ fun PhoneRemoteScreen(
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = if (isConnected) {
-                                        "Báo cáo thay đổi mã PIN TV: $pinChanges lần"
-                                    } else {
-                                        "Báo cáo thay đổi mã PIN TV: Chờ kết nối TV"
+                                    text = when {
+                                        !isConnected -> "Báo cáo thay đổi mã PIN TV: Chờ kết nối TV"
+                                        !liveStatus!!.isPinConfigured -> "Mã PIN TV: Chưa thiết lập"
+                                        pinChanges > 0 -> "Báo cáo thay đổi mã PIN TV: $pinChanges lần"
+                                        else -> "Mã PIN 8 số TV: Đã thiết lập & sẵn sàng"
                                     },
                                     style = MaterialTheme.typography.labelLarge,
                                     color = if (hasPinChanges) semantic.warning else MaterialTheme.colorScheme.onSurface
@@ -915,7 +1053,8 @@ fun PhoneRemoteScreen(
                                             val src = liveStatus!!.lastPinChangedSource.ifBlank { "Trên TV" }
                                             "Lần gần nhất: $lastChangeFormatted ($src)"
                                         }
-                                        else -> "Chưa có thay đổi PIN nào được ghi nhận"
+                                        liveStatus?.isPinConfigured == true -> "Đã lưu mã PIN trên TV (chưa có lần đổi lại nào)"
+                                        else -> "Chưa có mã PIN trên TV — hãy tạo mã PIN mới bên dưới"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -924,31 +1063,99 @@ fun PhoneRemoteScreen(
                         }
                     }
 
+                    if (isConnected) {
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Pin,
+                                    contentDescription = null,
+                                    tint = semantic.family,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Luôn hỏi PIN 8 số khi đổi chế độ trên Điện thoại",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = if (liveStatus!!.requirePinForPairedPhone) {
+                                            "Đang bật — Mọi nút đổi chế độ trên ĐT đều hỏi lại PIN 8 số"
+                                        } else {
+                                            "Đang tắt — Bấm 1 chạm để đổi (vẫn có thể nhập PIN ở khung khóa TV)"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = liveStatus.requirePinForPairedPhone,
+                                    onCheckedChange = onToggleRemoteRequirePin,
+                                    modifier = Modifier.testTag("remote_toggle_require_pin_switch")
+                                )
+                            }
+                        }
+                    }
+
                     val hasValidPairToken = isConnected && remoteState.connectedPairToken.isNotBlank()
-                    FilledTonalButton(
-                        onClick = {
-                            if (hasValidPairToken) {
-                                startResetPinWithPhoneAuth()
-                            } else {
-                                showQuickPairForPinDialog = true
-                            }
-                        },
-                        enabled = !remoteState.isConnecting,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(50.dp)
-                            .tvFocusHighlight(shape = RoundedCornerShape(25.dp))
-                            .testTag("remote_reset_pin_button")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Default.LockReset, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            when {
-                                isConnected && !liveStatus!!.isPinConfigured -> "Tạo mã PIN 8 số cho TV"
-                                hasValidPairToken -> "Đặt lại mã PIN 8 số cho TV"
-                                else -> "Đặt lại mã PIN 8 số cho TV (Ghép QR/6 số)"
+                        FilledTonalButton(
+                            onClick = {
+                                if (hasValidPairToken) {
+                                    startResetPinWithPhoneAuth()
+                                } else {
+                                    showQuickPairForPinDialog = true
+                                }
+                            },
+                            enabled = !remoteState.isConnecting,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 50.dp)
+                                .tvFocusHighlight(shape = RoundedCornerShape(25.dp))
+                                .testTag("remote_reset_pin_button")
+                        ) {
+                            Icon(Icons.Default.LockReset, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = when {
+                                    isConnected && !liveStatus!!.isPinConfigured -> "Tạo PIN 8 số"
+                                    hasValidPairToken -> "Đặt lại PIN TV"
+                                    else -> "Đặt PIN (Ghép QR)"
+                                },
+                                maxLines = 1
+                            )
+                        }
+
+                        if (isConnected && liveStatus!!.isPinConfigured) {
+                            OutlinedButton(
+                                onClick = onRemoteVerifyPin,
+                                enabled = !remoteState.isConnecting,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 50.dp)
+                                    .tvFocusHighlight(shape = RoundedCornerShape(25.dp))
+                                    .testTag("remote_verify_pin_button")
+                            ) {
+                                Icon(Icons.Default.Pin, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Kiểm tra PIN", maxLines = 1)
                             }
-                        )
+                        }
                     }
                 }
 
@@ -1209,7 +1416,11 @@ fun PhoneRemoteScreen(
 
                 if (remoteState.discoveredTvs.isEmpty()) {
                     Text(
-                        text = "Đang tự động quét toàn bộ Wi-Fi nhà để tìm Xiaomi Google TV (mất khoảng 1–2 giây)...",
+                        text = if (remoteState.isScanning) {
+                            "Đang quét toàn bộ Wi-Fi nhà để tìm Xiaomi Google TV..."
+                        } else {
+                            "Chưa tìm thấy TV trên Wi-Fi hiện tại. Kiểm tra TV đang mở cùng Wi-Fi, rồi bấm Quét lại hoặc dùng QR / Mã 6 số."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

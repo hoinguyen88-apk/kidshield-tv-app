@@ -18,14 +18,14 @@ class BootCompletedReceiver : BroadcastReceiver() {
             action == Intent.ACTION_MY_PACKAGE_REPLACED
         ) {
             val appContext = context.applicationContext
-            val prefs = GuardPreferences(appContext)
+            val app = appContext as? KidShieldApp
+            val prefs = app?.preferences ?: GuardPreferences(appContext)
             if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) {
                 KidShieldVpnService.stopBlock(appContext)
                 BreakUnlockAlarmScheduler.cancel(appContext)
                 return
             }
             val pendingResult = goAsync()
-            val app = appContext as? KidShieldApp
             if (app == null) {
                 pendingResult.finish()
                 return

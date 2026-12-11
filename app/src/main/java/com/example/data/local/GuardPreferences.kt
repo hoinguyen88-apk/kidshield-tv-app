@@ -20,8 +20,9 @@ class GuardPreferences @JvmOverloads constructor(
 ) {
 
     private val appContext: Context = context.applicationContext ?: context
+    private val backupLock = Any()
 
-    private val isUserUnlocked: Boolean
+    internal val isUserUnlocked: Boolean
         get() {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return true
             val um = appContext.getSystemService(UserManager::class.java) ?: return true
@@ -32,6 +33,10 @@ class GuardPreferences @JvmOverloads constructor(
         appContext.createDeviceProtectedStorageContext()
     } else {
         appContext
+    }
+
+    init {
+        migrateCeToDeBeforeOpeningPrefs()
     }
 
     // Volatile / high-frequency runtime flags (timer ticks, active lockout, cooldown)
@@ -45,13 +50,35 @@ class GuardPreferences @JvmOverloads constructor(
     init {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isUserUnlocked) {
             if (!securityPrefs.getBoolean(KEY_CE_MIGRATED, false)) {
-                runCatching { storageContext.moveSharedPreferencesFrom(appContext, PREFS_NAME) }
-                runCatching { storageContext.moveSharedPreferencesFrom(appContext, SECURITY_PREFS_NAME) }
                 securityPrefs.edit().putBoolean(KEY_CE_MIGRATED, true).commit()
             }
         }
-        migrateLegacySecurityKeysFromRuntimePrefs()
-        restoreSecurityPrefsFromAtomicBackupIfMissing()
+        synchronized(backupLock) {
+            restoreSecurityPrefsFromAtomicBackupIfMissing()
+            migrateLegacySecurityKeysFromRuntimePrefs()
+        }
+    }
+
+    private fun migrateCeToDeBeforeOpeningPrefs() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N || !isUserUnlocked) return
+        val marker = File(storageContext.filesDir, ".ce_de_migrated_v14")
+        if (marker.exists()) return
+        val ceSharedPrefsDir = runCatching { File(appContext.dataDir, "shared_prefs") }.getOrNull()
+        val deSharedPrefsDir = runCatching { File(storageContext.dataDir, "shared_prefs") }.getOrNull()
+        val ceHasSecurity = ceSharedPrefsDir?.let { File(it, "$SECURITY_PREFS_NAME.xml").exists() } == true
+        val deHasSecurity = deSharedPrefsDir?.let { File(it, "$SECURITY_PREFS_NAME.xml").exists() } == true
+        if (ceHasSecurity && !deHasSecurity) {
+            runCatching { storageContext.moveSharedPreferencesFrom(appContext, SECURITY_PREFS_NAME) }
+        }
+        val ceHasRuntime = ceSharedPrefsDir?.let { File(it, "$PREFS_NAME.xml").exists() } == true
+        val deHasRuntime = deSharedPrefsDir?.let { File(it, "$PREFS_NAME.xml").exists() } == true
+        if (ceHasRuntime && !deHasRuntime) {
+            runCatching { storageContext.moveSharedPreferencesFrom(appContext, PREFS_NAME) }
+        }
+        runCatching {
+            marker.parentFile?.mkdirs()
+            marker.writeText("1")
+        }
     }
 
     val isTvDevice: Boolean = forceTvDeviceForTest ?: detectTvDevice(storageContext)
@@ -195,14 +222,21 @@ class GuardPreferences @JvmOverloads constructor(
         changedAtMillis: Long,
         source: String
     ) {
-        securityPrefs.edit()
-            .putString(KEY_PIN_HASH, hashBase64)
-            .putString(KEY_PIN_SALT, saltBase64)
-            .putInt(KEY_PIN_CHANGE_COUNT, changeCount.coerceAtLeast(0))
-            .putLong(KEY_LAST_PIN_CHANGED_AT_MILLIS, changedAtMillis.coerceAtLeast(0L))
-            .putString(KEY_LAST_PIN_CHANGED_SOURCE, source)
-            .commit()
-        writeAtomicBackupSnapshot()
+        synchronized(backupLock) {
+            securityPrefs.edit()
+                .putString(KEY_PIN_HASH, hashBase64)
+                .putString(KEY_PIN_SALT, saltBase64)
+                .putInt(KEY_PIN_CHANGE_COUNT, changeCount.coerceAtLeast(0))
+                .putLong(KEY_LAST_PIN_CHANGED_AT_MILLIS, changedAtMillis.coerceAtLeast(0L))
+                .putString(KEY_LAST_PIN_CHANGED_SOURCE, source)
+                .commit()
+            // Never retain old legacy PIN hashes in high-frequency runtimePrefs
+            runtimePrefs.edit()
+                .remove(KEY_PIN_HASH)
+                .remove(KEY_PIN_SALT)
+                .commit()
+            writeAtomicBackupSnapshot()
+        }
     }
 
     var activeSessionId: Long
@@ -385,6 +419,13 @@ class GuardPreferences @JvmOverloads constructor(
             editor.commit()
             writeAtomicBackupSnapshot()
         }
+        // Scrub legacy PIN entries from runtimePrefs once securityPrefs holds a configured PIN
+        if (isPinConfigured && (runtimePrefs.contains(KEY_PIN_HASH) || runtimePrefs.contains(KEY_PIN_SALT))) {
+            runtimePrefs.edit()
+                .remove(KEY_PIN_HASH)
+                .remove(KEY_PIN_SALT)
+                .commit()
+        }
     }
 
     private fun backupFiles(): List<File> {
@@ -400,32 +441,62 @@ class GuardPreferences @JvmOverloads constructor(
         return list
     }
 
-    private fun writeAtomicBackupSnapshot() {
-        val json = JSONObject().apply {
-            put("pinHash", securityPrefs.getString(KEY_PIN_HASH, "") ?: "")
-            put("pinSalt", securityPrefs.getString(KEY_PIN_SALT, "") ?: "")
-            put("pinChangeCount", securityPrefs.getInt(KEY_PIN_CHANGE_COUNT, 0))
-            put("lastPinChangedAtMillis", securityPrefs.getLong(KEY_LAST_PIN_CHANGED_AT_MILLIS, 0L))
-            put("lastPinChangedSource", securityPrefs.getString(KEY_LAST_PIN_CHANGED_SOURCE, "") ?: "")
-            put("pairingCode", securityPrefs.getString(KEY_PAIRING_CODE, "") ?: "")
-            put("tvPairToken", securityPrefs.getString(KEY_TV_PAIR_TOKEN, "") ?: "")
-            put("lastRemoteHost", securityPrefs.getString(KEY_LAST_REMOTE_HOST, "") ?: "")
-            put("lastRemotePort", securityPrefs.getInt(KEY_LAST_REMOTE_PORT, 8745))
-            put("lastRemotePairToken", securityPrefs.getString(KEY_LAST_REMOTE_PAIR_TOKEN, "") ?: "")
-            put("parentOwnerName", securityPrefs.getString(KEY_PARENT_OWNER_NAME, DEFAULT_PARENT_OWNER_NAME) ?: DEFAULT_PARENT_OWNER_NAME)
-            put("watchLimitMinutes", securityPrefs.getInt(KEY_WATCH_LIMIT_MINUTES, DEFAULT_WATCH_MINUTES))
-            put("breakDurationMinutes", securityPrefs.getInt(KEY_BREAK_DURATION_MINUTES, DEFAULT_BREAK_MINUTES))
-            put("updatedAt", System.currentTimeMillis())
-        }.toString()
+    private fun readBackupSnapshots(): List<JSONObject> {
+        return backupFiles()
+            .asSequence()
+            .filter { it.exists() && it.length() > 10L }
+            .mapNotNull { file -> runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull() }
+            .toList()
+    }
 
-        backupFiles().forEach { target ->
-            runCatching {
-                target.parentFile?.mkdirs()
-                val tmp = File(target.parentFile, "${target.name}.tmp")
-                tmp.writeText(json, Charsets.UTF_8)
-                if (!tmp.renameTo(target)) {
-                    target.writeText(json, Charsets.UTF_8)
-                    tmp.delete()
+    private fun writeAtomicBackupSnapshot() {
+        synchronized(backupLock) {
+            var pinHash = securityPrefs.getString(KEY_PIN_HASH, "") ?: ""
+            var pinSalt = securityPrefs.getString(KEY_PIN_SALT, "") ?: ""
+            var pinChangeCountVal = securityPrefs.getInt(KEY_PIN_CHANGE_COUNT, 0)
+            var lastPinChangedAtVal = securityPrefs.getLong(KEY_LAST_PIN_CHANGED_AT_MILLIS, 0L)
+            var lastPinChangedSourceVal = securityPrefs.getString(KEY_LAST_PIN_CHANGED_SOURCE, "") ?: ""
+
+            // Never overwrite an existing backed-up PIN with blank values
+            if (pinHash.isBlank() || pinSalt.isBlank()) {
+                val existingPinSnap = readBackupSnapshots()
+                    .filter { it.optString("pinHash", "").isNotBlank() && it.optString("pinSalt", "").isNotBlank() }
+                    .maxByOrNull { it.optLong("updatedAt", 0L) }
+                if (existingPinSnap != null) {
+                    pinHash = existingPinSnap.optString("pinHash", "")
+                    pinSalt = existingPinSnap.optString("pinSalt", "")
+                    pinChangeCountVal = existingPinSnap.optInt("pinChangeCount", 0).coerceAtLeast(0)
+                    lastPinChangedAtVal = existingPinSnap.optLong("lastPinChangedAtMillis", 0L).coerceAtLeast(0L)
+                    lastPinChangedSourceVal = existingPinSnap.optString("lastPinChangedSource", "")
+                }
+            }
+
+            val json = JSONObject().apply {
+                put("pinHash", pinHash)
+                put("pinSalt", pinSalt)
+                put("pinChangeCount", pinChangeCountVal)
+                put("lastPinChangedAtMillis", lastPinChangedAtVal)
+                put("lastPinChangedSource", lastPinChangedSourceVal)
+                put("pairingCode", securityPrefs.getString(KEY_PAIRING_CODE, "") ?: "")
+                put("tvPairToken", securityPrefs.getString(KEY_TV_PAIR_TOKEN, "") ?: "")
+                put("lastRemoteHost", securityPrefs.getString(KEY_LAST_REMOTE_HOST, "") ?: "")
+                put("lastRemotePort", securityPrefs.getInt(KEY_LAST_REMOTE_PORT, 8745))
+                put("lastRemotePairToken", securityPrefs.getString(KEY_LAST_REMOTE_PAIR_TOKEN, "") ?: "")
+                put("parentOwnerName", securityPrefs.getString(KEY_PARENT_OWNER_NAME, DEFAULT_PARENT_OWNER_NAME) ?: DEFAULT_PARENT_OWNER_NAME)
+                put("watchLimitMinutes", securityPrefs.getInt(KEY_WATCH_LIMIT_MINUTES, DEFAULT_WATCH_MINUTES))
+                put("breakDurationMinutes", securityPrefs.getInt(KEY_BREAK_DURATION_MINUTES, DEFAULT_BREAK_MINUTES))
+                put("updatedAt", System.currentTimeMillis())
+            }.toString()
+
+            backupFiles().forEach { target ->
+                runCatching {
+                    target.parentFile?.mkdirs()
+                    val tmp = File(target.parentFile, "${target.name}.${Thread.currentThread().id}.tmp")
+                    tmp.writeText(json, Charsets.UTF_8)
+                    if (!tmp.renameTo(target)) {
+                        target.writeText(json, Charsets.UTF_8)
+                        tmp.delete()
+                    }
                 }
             }
         }
@@ -433,58 +504,58 @@ class GuardPreferences @JvmOverloads constructor(
 
     private fun restoreSecurityPrefsFromAtomicBackupIfMissing() {
         val needsPinRestore = !securityPrefs.contains(KEY_PIN_HASH) ||
-            securityPrefs.getString(KEY_PIN_HASH, null).isNullOrBlank()
+            securityPrefs.getString(KEY_PIN_HASH, null).isNullOrBlank() ||
+            securityPrefs.getString(KEY_PIN_SALT, null).isNullOrBlank()
         val needsTokenRestore = securityPrefs.getString(KEY_TV_PAIR_TOKEN, null).isNullOrBlank() ||
             securityPrefs.getString(KEY_LAST_REMOTE_PAIR_TOKEN, null).isNullOrBlank()
         if (!needsPinRestore && !needsTokenRestore) return
 
-        val snapshot = backupFiles()
-            .asSequence()
-            .filter { it.exists() && it.length() > 10L }
-            .mapNotNull { file -> runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull() }
+        val snapshots = readBackupSnapshots()
+        if (snapshots.isEmpty()) return
+
+        val pinSnapshot = snapshots
+            .filter { it.optString("pinHash", "").isNotBlank() && it.optString("pinSalt", "").isNotBlank() }
             .maxByOrNull { it.optLong("updatedAt", 0L) }
-            ?: return
+        val latestSnapshot = snapshots.maxByOrNull { it.optLong("updatedAt", 0L) } ?: return
 
         val editor = securityPrefs.edit()
         var restored = false
 
-        val backupHash = snapshot.optString("pinHash", "")
-        val backupSalt = snapshot.optString("pinSalt", "")
-        if (needsPinRestore && backupHash.isNotBlank() && backupSalt.isNotBlank()) {
-            editor.putString(KEY_PIN_HASH, backupHash)
-            editor.putString(KEY_PIN_SALT, backupSalt)
-            editor.putInt(KEY_PIN_CHANGE_COUNT, snapshot.optInt("pinChangeCount", 0).coerceAtLeast(0))
-            editor.putLong(KEY_LAST_PIN_CHANGED_AT_MILLIS, snapshot.optLong("lastPinChangedAtMillis", 0L).coerceAtLeast(0L))
-            editor.putString(KEY_LAST_PIN_CHANGED_SOURCE, snapshot.optString("lastPinChangedSource", ""))
+        if (needsPinRestore && pinSnapshot != null) {
+            editor.putString(KEY_PIN_HASH, pinSnapshot.optString("pinHash", ""))
+            editor.putString(KEY_PIN_SALT, pinSnapshot.optString("pinSalt", ""))
+            editor.putInt(KEY_PIN_CHANGE_COUNT, pinSnapshot.optInt("pinChangeCount", 0).coerceAtLeast(0))
+            editor.putLong(KEY_LAST_PIN_CHANGED_AT_MILLIS, pinSnapshot.optLong("lastPinChangedAtMillis", 0L).coerceAtLeast(0L))
+            editor.putString(KEY_LAST_PIN_CHANGED_SOURCE, pinSnapshot.optString("lastPinChangedSource", ""))
             restored = true
         }
 
-        val backupPairCode = snapshot.optString("pairingCode", "")
+        val backupPairCode = latestSnapshot.optString("pairingCode", "")
         if (securityPrefs.getString(KEY_PAIRING_CODE, null).isNullOrBlank() && backupPairCode.length == 6) {
             editor.putString(KEY_PAIRING_CODE, backupPairCode)
             restored = true
         }
 
-        val backupTvToken = snapshot.optString("tvPairToken", "")
+        val backupTvToken = latestSnapshot.optString("tvPairToken", "")
         if (securityPrefs.getString(KEY_TV_PAIR_TOKEN, null).isNullOrBlank() && backupTvToken.isNotBlank()) {
             editor.putString(KEY_TV_PAIR_TOKEN, backupTvToken)
             restored = true
         }
 
-        val backupRemoteHost = snapshot.optString("lastRemoteHost", "")
+        val backupRemoteHost = latestSnapshot.optString("lastRemoteHost", "")
         if (securityPrefs.getString(KEY_LAST_REMOTE_HOST, null).isNullOrBlank() && backupRemoteHost.isNotBlank()) {
             editor.putString(KEY_LAST_REMOTE_HOST, backupRemoteHost)
-            editor.putInt(KEY_LAST_REMOTE_PORT, snapshot.optInt("lastRemotePort", 8745))
+            editor.putInt(KEY_LAST_REMOTE_PORT, latestSnapshot.optInt("lastRemotePort", 8745))
             restored = true
         }
 
-        val backupRemoteToken = snapshot.optString("lastRemotePairToken", "")
+        val backupRemoteToken = latestSnapshot.optString("lastRemotePairToken", "")
         if (securityPrefs.getString(KEY_LAST_REMOTE_PAIR_TOKEN, null).isNullOrBlank() && backupRemoteToken.isNotBlank()) {
             editor.putString(KEY_LAST_REMOTE_PAIR_TOKEN, backupRemoteToken)
             restored = true
         }
 
-        val backupOwner = snapshot.optString("parentOwnerName", "")
+        val backupOwner = latestSnapshot.optString("parentOwnerName", "")
         if (!securityPrefs.contains(KEY_PARENT_OWNER_NAME) && backupOwner.isNotBlank()) {
             editor.putString(KEY_PARENT_OWNER_NAME, backupOwner)
             restored = true
