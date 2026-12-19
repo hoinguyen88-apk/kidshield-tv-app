@@ -7,6 +7,7 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import com.example.data.local.GuardPreferences
 import com.example.data.model.DeviceRole
@@ -28,8 +29,24 @@ object TvPowerController {
             putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponentName(context))
             putExtra(
                 DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                "Cấp quyền Quản trị thiết bị để phụ huynh có thể tắt màn hình / đưa Xiaomi Google TV về chế độ ngủ ngay từ điện thoại."
+                "Cấp quyền Quản trị thiết bị để chặn trẻ tự ý gỡ cài đặt KidShield TV khi chưa nhập mật khẩu PIN 8 số, đồng thời hỗ trợ tắt màn hình TV từ xa."
             )
+        }
+    }
+
+    fun removeDeviceAdmin(context: Context): Boolean {
+        val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
+            ?: return false
+        if (!isDeviceAdminActive(context)) return true
+        return runCatching {
+            dpm.removeActiveAdmin(adminComponentName(context))
+            true
+        }.getOrDefault(false)
+    }
+
+    fun buildUninstallAppIntent(context: Context): Intent {
+        return Intent(Intent.ACTION_DELETE, Uri.parse("package:${context.packageName}")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
 

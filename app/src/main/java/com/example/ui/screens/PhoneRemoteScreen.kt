@@ -1424,6 +1424,14 @@ fun PhoneRemoteScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (remoteState.scanDiagnosticHint.isNotBlank()) {
+                        Text(
+                            text = remoteState.scanDiagnosticHint,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.testTag("remote_scan_subnet_hint")
+                        )
+                    }
                 } else {
                     remoteState.discoveredTvs.forEach { tv ->
                         val isCurrentlyConnected = remoteState.connectedHost == tv.host

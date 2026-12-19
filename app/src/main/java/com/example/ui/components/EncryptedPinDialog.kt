@@ -127,6 +127,14 @@ fun EncryptedPinDialog(
             "Xác nhận PIN để Mở lại TV"
         state.step == PinStep.ENTER_CURRENT && state.action == PinAction.VERIFY_WAKE_LOCAL_TV ->
             "Nhập PIN để Mở lại màn hình TV"
+        state.step == PinStep.ENTER_CURRENT && state.action == PinAction.VERIFY_ENABLE_UNINSTALL_LOCK ->
+            "Nhập PIN → Bật khóa chống gỡ"
+        state.step == PinStep.ENTER_CURRENT && state.action == PinAction.VERIFY_DISABLE_UNINSTALL_LOCK ->
+            "Nhập PIN → Tắt khóa chống gỡ"
+        state.step == PinStep.ENTER_CURRENT && state.action == PinAction.VERIFY_UNINSTALL_APP ->
+            "Xác nhận mật khẩu để Gỡ ứng dụng"
+        state.step == PinStep.ENTER_CURRENT && state.action == PinAction.VERIFY_UNINSTALL_ADMIN_GUARD ->
+            "Chống gỡ bảo vệ • Nhập PIN 8 số"
         else -> stringResource(titleRes)
     }
     val subtitleRes = when (state.step) {
@@ -144,6 +152,14 @@ fun EncryptedPinDialog(
         PinAction.REMOTE_SWITCH_KIDS,
         PinAction.REMOTE_GRANT_1H ->
             "Nhập đúng mã PIN 8 số đang lưu trên Xiaomi Google TV để chuyển chế độ ngay từ Điện thoại."
+        PinAction.VERIFY_ENABLE_UNINSTALL_LOCK ->
+            "Dùng chung mã PIN 8 số chuyển chế độ để bật khóa chống gỡ ứng dụng trên TV."
+        PinAction.VERIFY_DISABLE_UNINSTALL_LOCK ->
+            "Nhập mã PIN 8 số chuyển chế độ để tắt bảo vệ chống gỡ ứng dụng trên TV."
+        PinAction.VERIFY_UNINSTALL_APP ->
+            "Nhập đúng mã PIN 8 số chuyển chế độ để tắt quyền bảo vệ và mở xác nhận gỡ KidShield TV."
+        PinAction.VERIFY_UNINSTALL_ADMIN_GUARD ->
+            "Phát hiện yêu cầu tắt quyền Quản trị thiết bị. Nhập mã PIN 8 số chuyển chế độ để xác nhận quyền Phụ huynh."
         else -> stringResource(subtitleRes)
     }
 

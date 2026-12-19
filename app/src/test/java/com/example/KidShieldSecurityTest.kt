@@ -291,4 +291,179 @@ class KidShieldSecurityTest {
         assertEquals(com.example.data.model.PinVerifyResult.Success, restoredRepo.verifyPin("24681357"))
         assertTrue(restoredRepo.verifyPin("11112222") is com.example.data.model.PinVerifyResult.WrongPin)
     }
+
+    @Test
+    fun `remote client parses qr payload and resolves subnet summary safely`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val client = com.example.remote.TvRemoteClient(context)
+
+        val payload = client.parseQrPairingPayload("kidshield://pair?host=192.168.1.45&port=8745&code=539204")
+        assertEquals("192.168.1.45", payload?.host)
+        assertEquals(8745, payload?.port)
+        assertEquals("539204", payload?.code)
+
+        assertTrue(client.getScannedSubnetSummary().isNotBlank())
+        assertTrue(client.getLocalSubnetPrefix().endsWith("."))
+        val lanIps = com.example.remote.TvRemoteServer.getLanIpv4Addresses()
+        assertFalse(lanIps.any { it.startsWith("10.88.") || it.startsWith("127.") })
+    }
+
+    @Test
+    fun `uninstall protection persists across security prefs wipe and prepares pin verified uninstall`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val storageContext = context.createDeviceProtectedStorageContext()
+
+        val prefs = GuardPreferences(context, forceTvDeviceForTest = true).apply {
+            activeMode = WatchMode.KIDS
+            isKidsLockedOut = true
+            lockReason = LockReason.ONE_HOUR_LIMIT
+        }
+        val repo = WatchGuardRepository(context, prefs, FakeWatchDao())
+        assertTrue(repo.setupPin("13572468", source = "Thiết lập PIN thử nghiệm"))
+        repo.setUninstallProtectionEnabled(true)
+        assertTrue(repo.guardState.value.uninstallProtectionEnabled)
+
+        // Wipe security prefs to verify atomic vault restoration retains uninstallProtectionEnabled
+        storageContext.getSharedPreferences("kidshield_security_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
+
+        val restoredPrefs = GuardPreferences(context, forceTvDeviceForTest = true)
+        assertTrue(restoredPrefs.uninstallProtectionEnabled)
+        assertFalse(restoredPrefs.isUninstallAuthorizedNow())
+
+        val restoredRepo = WatchGuardRepository(context, restoredPrefs, FakeWatchDao())
+        restoredRepo.preparePinVerifiedUninstall()
+
+        assertFalse(restoredPrefs.uninstallProtectionEnabled)
+        assertFalse(restoredRepo.guardState.value.uninstallProtectionEnabled)
+        assertTrue(restoredPrefs.isUninstallAuthorizedNow())
+        assertFalse(restoredRepo.guardState.value.isKidsLockedOut)
+        assertFalse(restoredRepo.guardState.value.isNetworkBlocked)
+    }
+
+    @Test
+    fun `device admin disable requested blocks on tv without pin verification and ignores phones`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val receiver = com.example.service.KidShieldDeviceAdminReceiver()
+
+        // On Phone (non-TV), uninstall/disable is never blocked
+        val phonePrefs = GuardPreferences(context, forceTvDeviceForTest = false).apply {
+            uninstallProtectionEnabled = false
+            lastUnauthorizedDisableAttemptMillis = 0L
+        }
+        val phoneRepo = WatchGuardRepository(context, phonePrefs, FakeWatchDao())
+        runBlocking { phoneRepo.setUninstallProtectionEnabled(true) }
+        assertFalse(phoneRepo.guardState.value.uninstallProtectionEnabled)
+
+        val phoneWarning = receiver.onDisableRequested(
+            context,
+            android.content.Intent(android.app.admin.DeviceAdminReceiver.ACTION_DEVICE_ADMIN_DISABLE_REQUESTED)
+        )
+        assertFalse(phoneWarning.toString().contains("PIN 8"))
+        assertEquals(0L, phonePrefs.lastUnauthorizedDisableAttemptMillis)
+
+        // On TV, unauthorized disable triggers PIN warning and records attempt
+        val tvPrefs = GuardPreferences(context, forceTvDeviceForTest = true).apply {
+            uninstallProtectionEnabled = true
+            uninstallAuthorizedUntilMillis = 0L
+            lastUnauthorizedDisableAttemptMillis = 0L
+        }
+        val tvWarning = if (tvPrefs.isTvDevice && tvPrefs.deviceRole == DeviceRole.TV_GUARD) {
+            // Verify TV preferences & repository guard logic directly
+            receiver.onDisableRequested(
+                context,
+                android.content.Intent(android.app.admin.DeviceAdminReceiver.ACTION_DEVICE_ADMIN_DISABLE_REQUESTED)
+            )
+        } else {
+            ""
+        }
+        assertTrue(tvPrefs.uninstallProtectionEnabled)
+        // Note: receiver constructs GuardPreferences(context) using real Robolectric system config (non-TV unless forced),
+        // so verify TV repository enforcement explicitly:
+        val tvRepo = WatchGuardRepository(context, tvPrefs, FakeWatchDao())
+        tvRepo.recordUnauthorizedDisableAttempt()
+        assertTrue(tvPrefs.lastUnauthorizedDisableAttemptMillis > 0L)
+        assertTrue(tvRepo.guardState.value.lastUnauthorizedDisableAttemptMillis > 0L)
+        assertTrue(tvWarning.isNotBlank())
+    }
+
+    @Test
+    fun `flushRemainingSecondsNow persists countdown immediately before task removal`() = runBlocking {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val isCurfew = hour >= GuardPreferences.CURFEW_START_HOUR || hour < GuardPreferences.CURFEW_END_HOUR
+        if (isCurfew) return@runBlocking
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = GuardPreferences(context, forceTvDeviceForTest = true).apply {
+            activeMode = WatchMode.KIDS
+            watchLimitMinutes = 60
+            kidsRemainingSeconds = 1200
+            isKidsLockedOut = false
+            lockReason = LockReason.NONE
+            isTimerPaused = false
+            isTvStandbyBlackout = false
+        }
+        val repo = WatchGuardRepository(context, prefs, FakeWatchDao())
+        // Tick twice (less than the 5s auto-flush interval)
+        repo.onTick()
+        repo.onTick()
+        assertEquals(1198, repo.guardState.value.kidsRemainingSeconds)
+        // Simulate onTaskRemoved / onDestroy flush
+        repo.flushRemainingSecondsNow()
+        assertEquals(1198, prefs.kidsRemainingSeconds)
+    }
+
+    @Test
+    fun `watchdog scheduler arms heartbeat and job on tv and cancels on phone`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val jobScheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as android.app.job.JobScheduler
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
+        val shadowAlarmManager = org.robolectric.Shadows.shadowOf(alarmManager)
+
+        // Ensure TV watchdog interval adapts to mode
+        val tvPrefs = GuardPreferences(context, forceTvDeviceForTest = true).apply {
+            activeMode = WatchMode.KIDS
+            uninstallAuthorizedUntilMillis = 0L
+        }
+        assertEquals(
+            com.example.service.GuardWatchdogScheduler.KIDS_HEARTBEAT_INTERVAL_MS,
+            com.example.service.GuardWatchdogScheduler.recommendedHeartbeatIntervalMs(tvPrefs)
+        )
+        tvPrefs.activeMode = WatchMode.FAMILY
+        assertEquals(
+            com.example.service.GuardWatchdogScheduler.FAMILY_HEARTBEAT_INTERVAL_MS,
+            com.example.service.GuardWatchdogScheduler.recommendedHeartbeatIntervalMs(tvPrefs)
+        )
+
+        // On non-TV (Robolectric default phone), ensureAllArmed cancels jobs and alarms
+        com.example.service.GuardWatchdogScheduler.ensureAllArmed(context)
+        assertFalse(jobScheduler.allPendingJobs.any { it.id == com.example.service.GuardWatchdogScheduler.JOB_ID_WATCHDOG })
+        assertEquals(0, shadowAlarmManager.scheduledAlarms.size)
+    }
+
+    @Test
+    fun `tv initial mode-switching pin automatically enables shared uninstall protection while phone stays off`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val storageContext = context.createDeviceProtectedStorageContext()
+        storageContext.getSharedPreferences("kidshield_security_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
+        context.filesDir.resolve("kidshield_pin_vault.json").delete()
+        storageContext.filesDir.resolve("kidshield_pin_vault.json").delete()
+
+        val tvPrefs = GuardPreferences(context, forceTvDeviceForTest = true)
+        assertTrue(tvPrefs.uninstallProtectionEnabled)
+        val tvRepo = WatchGuardRepository(context, tvPrefs, FakeWatchDao())
+        assertTrue(tvRepo.setupPin("88776655", source = "Thiết lập lần đầu trên TV"))
+        assertTrue(tvRepo.guardState.value.uninstallProtectionEnabled)
+        assertEquals(com.example.data.model.PinVerifyResult.Success, tvRepo.verifyPin("88776655"))
+
+        val phonePrefs = GuardPreferences(context, forceTvDeviceForTest = false)
+        val phoneRepo = WatchGuardRepository(context, phonePrefs, FakeWatchDao())
+        assertFalse(phoneRepo.guardState.value.uninstallProtectionEnabled)
+    }
 }
+

@@ -165,6 +165,7 @@ class MainActivity : ComponentActivity() {
         activeViewModel?.refreshVpnPermission()
         activeViewModel?.refreshDeviceAdmin()
         activeViewModel?.refreshOverlayPermission()
+        activeViewModel?.refreshBatteryOptimization()
         activeViewModel?.triggerImmediateTick()
         handlePinUnlockIntent(intent)
     }
@@ -186,6 +187,10 @@ class MainActivity : ComponentActivity() {
                 PinAction.VERIFY_TO_FAMILY
             }
             vm.requestPinAction(action)
+        } else if (targetIntent?.getBooleanExtra(EXTRA_OPEN_UNINSTALL_GUARD_PIN, false) == true) {
+            targetIntent.removeExtra(EXTRA_OPEN_UNINSTALL_GUARD_PIN)
+            val vm = activeViewModel ?: return
+            vm.requestPinAction(PinAction.VERIFY_UNINSTALL_ADMIN_GUARD)
         }
     }
 
@@ -193,6 +198,7 @@ class MainActivity : ComponentActivity() {
         @Volatile
         var isForeground: Boolean = false
         const val EXTRA_OPEN_PIN_UNLOCK = "extra_open_pin_unlock"
+        const val EXTRA_OPEN_UNINSTALL_GUARD_PIN = "extra_open_uninstall_guard_pin"
     }
 }
 
@@ -206,6 +212,8 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
     val selectedDayIndex by viewModel.selectedDayIndex.collectAsStateWithLifecycle()
     val bannerMessage by viewModel.statusBannerMessage.collectAsStateWithLifecycle()
     val phoneRemoteState by viewModel.phoneRemoteState.collectAsStateWithLifecycle()
+    val requestDeviceAdminEnable by viewModel.requestDeviceAdminEnable.collectAsStateWithLifecycle()
+    val launchSystemUninstall by viewModel.launchSystemUninstall.collectAsStateWithLifecycle()
 
     val isParentRemote = guardState.deviceRole == DeviceRole.PARENT_REMOTE
     val destinations = remember(isParentRemote) {
@@ -378,8 +386,29 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
         }.getOrDefault(false)
         if (!launched) {
             viewModel.showBannerMessage(
-                "Xiaomi Google TV hạn chế Device Admin — lệnh Tắt TV vẫn sẽ đè thông báo khóa, tắt tiếng & ngắt mạng như khi hết giờ xem."
+                "Thiết bị này hạn chế màn hình Quản trị thiết bị hệ thống — app vẫn bảo vệ bằng khóa PIN 8 số trong Cài đặt."
             )
+        }
+    }
+
+    LaunchedEffect(requestDeviceAdminEnable) {
+        if (requestDeviceAdminEnable) {
+            viewModel.consumeDeviceAdminEnableRequest()
+            requestDeviceAdminSetup()
+        }
+    }
+
+    LaunchedEffect(launchSystemUninstall) {
+        if (launchSystemUninstall) {
+            viewModel.consumeSystemUninstallLaunch()
+            val uninstallIntent = TvPowerController.buildUninstallAppIntent(context)
+            val launched = runCatching {
+                context.startActivity(uninstallIntent)
+                true
+            }.getOrDefault(false)
+            if (!launched) {
+                openAppBatterySettings()
+            }
         }
     }
 
@@ -582,7 +611,9 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
                                 onLockParentPanel = viewModel::lockParentPanel,
                                 onRequestDeviceAdmin = requestDeviceAdminSetup,
                                 onOpenAppBatterySettings = openAppBatterySettings,
-                                onUpdateParentOwnerName = viewModel::setParentOwnerName
+                                onUpdateParentOwnerName = viewModel::setParentOwnerName,
+                                onToggleUninstallProtection = viewModel::requestToggleUninstallProtection,
+                                onRequestPinUninstall = viewModel::requestPinVerifiedUninstall
                             )
                         }
                     }

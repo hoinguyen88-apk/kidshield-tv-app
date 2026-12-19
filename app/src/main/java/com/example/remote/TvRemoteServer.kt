@@ -1,8 +1,13 @@
 package com.example.remote
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import com.example.BuildConfig
 import com.example.data.model.LockReason
@@ -24,6 +29,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -40,6 +46,8 @@ class TvRemoteServer(
     private var udpJob: Job? = null
     private var nsdManager: NsdManager? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
     var listeningPort: Int = DEFAULT_PORT
@@ -52,16 +60,14 @@ class TvRemoteServer(
     fun start() {
         if (isRunning) return
         isRunning = true
+        acquireMulticastLock()
+        registerWifiNetworkMonitor()
         acceptJob = scope.launch {
             try {
-                val socket = runCatching {
-                    ServerSocket().apply {
-                        reuseAddress = true
-                        bind(InetSocketAddress(DEFAULT_PORT))
-                    }
-                }.getOrElse { ServerSocket(0) }
+                val socket = bindHttpServerSocketWithRetry()
                 serverSocket = socket
                 listeningPort = socket.localPort
+                repository.updateServerPort(listeningPort)
                 registerNsdService(listeningPort)
                 startUdpDiscoveryResponder(listeningPort)
 
@@ -77,9 +83,25 @@ class TvRemoteServer(
         }
     }
 
+    private suspend fun bindHttpServerSocketWithRetry(): ServerSocket {
+        repeat(5) { attempt ->
+            val bound = runCatching {
+                ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(DEFAULT_PORT))
+                }
+            }.getOrNull()
+            if (bound != null) return bound
+            if (attempt < 4) delay(250L)
+        }
+        return ServerSocket(0)
+    }
+
     fun stop() {
         isRunning = false
+        unregisterWifiNetworkMonitor()
         unregisterNsdService()
+        releaseMulticastLock()
         acceptJob?.cancel()
         acceptJob = null
         udpJob?.cancel()
@@ -90,20 +112,83 @@ class TvRemoteServer(
         udpSocket = null
     }
 
+    private fun acquireMulticastLock() {
+        runCatching {
+            if (multicastLock == null) {
+                val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                multicastLock = wm?.createMulticastLock("kidshield_tv_server_multicast")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (multicastLock?.isHeld != true) {
+                multicastLock?.acquire()
+            }
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        runCatching {
+            if (multicastLock?.isHeld == true) {
+                multicastLock?.release()
+            }
+        }
+    }
+
+    private fun registerWifiNetworkMonitor() {
+        if (networkCallback != null) return
+        val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (!isRunning) return
+                repository.updateServerPort(listeningPort)
+                if (registrationListener == null) {
+                    registerNsdService(listeningPort)
+                }
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
+                if (!isRunning) return
+                repository.updateServerPort(listeningPort)
+            }
+        }
+        networkCallback = cb
+        runCatching { cm.registerNetworkCallback(request, cb) }
+    }
+
+    private fun unregisterWifiNetworkMonitor() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        runCatching { cm?.unregisterNetworkCallback(cb) }
+    }
+
     private fun startUdpDiscoveryResponder(httpPort: Int) {
         udpJob?.cancel()
         udpJob = scope.launch {
             try {
-                val sock = DatagramSocket(null).apply {
-                    reuseAddress = true
-                    broadcast = true
-                    bind(InetSocketAddress(DISCOVERY_PORT))
+                var sock: DatagramSocket? = null
+                repeat(5) { attempt ->
+                    sock = runCatching {
+                        DatagramSocket(null).apply {
+                            reuseAddress = true
+                            broadcast = true
+                            bind(InetSocketAddress(DISCOVERY_PORT))
+                        }
+                    }.getOrNull()
+                    if (sock != null) return@repeat
+                    if (attempt < 4) delay(250L)
                 }
-                udpSocket = sock
+                val boundSock = sock ?: return@launch
+                udpSocket = boundSock
                 val buffer = ByteArray(256)
-                while (isActive && !sock.isClosed) {
+                while (isActive && !boundSock.isClosed) {
                     val packet = DatagramPacket(buffer, buffer.size)
-                    sock.receive(packet)
+                    boundSock.receive(packet)
                     val msg = String(packet.data, 0, packet.length, Charsets.UTF_8).trim()
                     val isDiscover = msg == DISCOVERY_MAGIC
                     val isPairLookup = msg.startsWith(PAIR_LOOKUP_PREFIX) &&
@@ -125,7 +210,7 @@ class TvRemoteServer(
                             packet.address,
                             packet.port
                         )
-                        runCatching { sock.send(replyPacket) }
+                        runCatching { boundSock.send(replyPacket) }
                     }
                 }
             } catch (_: Exception) {
@@ -464,9 +549,14 @@ class TvRemoteServer(
                         name.startsWith("ppp") ||
                         name.startsWith("rmnet") ||
                         name.startsWith("ccmni") ||
+                        name.startsWith("clat") ||
+                        name.startsWith("v4-") ||
+                        name.startsWith("wwan") ||
+                        name.startsWith("epdg") ||
+                        name.startsWith("ipsec") ||
+                        name.startsWith("wg") ||
                         name.startsWith("p2p") ||
-                        name.startsWith("dummy") ||
-                        name.startsWith("v4-rmnet")
+                        name.startsWith("dummy")
                     ) {
                         continue
                     }

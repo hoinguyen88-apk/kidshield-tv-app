@@ -239,6 +239,27 @@ class GuardPreferences @JvmOverloads constructor(
         }
     }
 
+    var uninstallProtectionEnabled: Boolean
+        get() = securityPrefs.getBoolean(KEY_UNINSTALL_PROTECTION_ENABLED, isTvDevice)
+        set(value) {
+            securityPrefs.edit().putBoolean(KEY_UNINSTALL_PROTECTION_ENABLED, value).commit()
+            writeAtomicBackupSnapshot()
+        }
+
+    var uninstallAuthorizedUntilMillis: Long
+        get() = runtimePrefs.getLong(KEY_UNINSTALL_AUTHORIZED_UNTIL_MILLIS, 0L)
+        set(value) {
+            runtimePrefs.edit().putLong(KEY_UNINSTALL_AUTHORIZED_UNTIL_MILLIS, value.coerceAtLeast(0L)).commit()
+        }
+
+    fun isUninstallAuthorizedNow(): Boolean = System.currentTimeMillis() < uninstallAuthorizedUntilMillis
+
+    var lastUnauthorizedDisableAttemptMillis: Long
+        get() = runtimePrefs.getLong(KEY_LAST_UNAUTHORIZED_DISABLE_ATTEMPT_MILLIS, 0L)
+        set(value) {
+            runtimePrefs.edit().putLong(KEY_LAST_UNAUTHORIZED_DISABLE_ATTEMPT_MILLIS, value.coerceAtLeast(0L)).commit()
+        }
+
     var activeSessionId: Long
         get() = runtimePrefs.getLong(KEY_ACTIVE_SESSION_ID, -1L)
         set(value) {
@@ -485,6 +506,7 @@ class GuardPreferences @JvmOverloads constructor(
                 put("parentOwnerName", securityPrefs.getString(KEY_PARENT_OWNER_NAME, DEFAULT_PARENT_OWNER_NAME) ?: DEFAULT_PARENT_OWNER_NAME)
                 put("watchLimitMinutes", securityPrefs.getInt(KEY_WATCH_LIMIT_MINUTES, DEFAULT_WATCH_MINUTES))
                 put("breakDurationMinutes", securityPrefs.getInt(KEY_BREAK_DURATION_MINUTES, DEFAULT_BREAK_MINUTES))
+                put("uninstallProtectionEnabled", securityPrefs.getBoolean(KEY_UNINSTALL_PROTECTION_ENABLED, isTvDevice))
                 put("updatedAt", System.currentTimeMillis())
             }.toString()
 
@@ -508,7 +530,8 @@ class GuardPreferences @JvmOverloads constructor(
             securityPrefs.getString(KEY_PIN_SALT, null).isNullOrBlank()
         val needsTokenRestore = securityPrefs.getString(KEY_TV_PAIR_TOKEN, null).isNullOrBlank() ||
             securityPrefs.getString(KEY_LAST_REMOTE_PAIR_TOKEN, null).isNullOrBlank()
-        if (!needsPinRestore && !needsTokenRestore) return
+        val needsUninstallRestore = !securityPrefs.contains(KEY_UNINSTALL_PROTECTION_ENABLED)
+        if (!needsPinRestore && !needsTokenRestore && !needsUninstallRestore) return
 
         val snapshots = readBackupSnapshots()
         if (snapshots.isEmpty()) return
@@ -561,6 +584,14 @@ class GuardPreferences @JvmOverloads constructor(
             restored = true
         }
 
+        if (!securityPrefs.contains(KEY_UNINSTALL_PROTECTION_ENABLED) && latestSnapshot.has("uninstallProtectionEnabled")) {
+            editor.putBoolean(
+                KEY_UNINSTALL_PROTECTION_ENABLED,
+                latestSnapshot.optBoolean("uninstallProtectionEnabled", isTvDevice)
+            )
+            restored = true
+        }
+
         if (restored) {
             editor.commit()
         }
@@ -610,6 +641,9 @@ class GuardPreferences @JvmOverloads constructor(
         private const val KEY_TV_STANDBY_BLACKOUT = "tv_standby_blackout"
         private const val KEY_AUDIO_MUTED_BY_LOCKOUT = "audio_muted_by_lockout"
         private const val KEY_PARENT_OWNER_NAME = "parent_owner_name"
+        private const val KEY_UNINSTALL_PROTECTION_ENABLED = "uninstall_protection_enabled"
+        private const val KEY_UNINSTALL_AUTHORIZED_UNTIL_MILLIS = "uninstall_authorized_until_millis"
+        private const val KEY_LAST_UNAUTHORIZED_DISABLE_ATTEMPT_MILLIS = "last_unauthorized_disable_attempt_millis"
 
         private fun generatePairingCode(): String {
             val num = SecureRandom().nextInt(900_000) + 100_000

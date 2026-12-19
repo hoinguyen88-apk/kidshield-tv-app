@@ -59,7 +59,10 @@ data class GuardState(
     val pinChangeCount: Int = 0,
     val lastPinChangedAtMillis: Long = 0L,
     val lastPinChangedSource: String = "",
-    val parentOwnerName: String = "Hội Nguyễn"
+    val parentOwnerName: String = "Hội Nguyễn",
+    val uninstallProtectionEnabled: Boolean = false,
+    val lastUnauthorizedDisableAttemptMillis: Long = 0L,
+    val isIgnoringBatteryOptimizations: Boolean = false
 )
 
 data class DailyUsagePoint(

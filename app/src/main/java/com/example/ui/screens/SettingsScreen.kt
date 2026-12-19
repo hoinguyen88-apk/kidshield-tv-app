@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.AddAlarm
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.ChildCare
+import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.EnhancedEncryption
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Layers
@@ -32,11 +33,13 @@ import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Pin
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.VpnLock
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -66,6 +69,9 @@ import com.example.data.model.GuardState
 import com.example.data.model.WatchMode
 import com.example.ui.components.tvFocusHighlight
 import com.example.ui.theme.LocalKidShieldColors
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun SettingsScreen(
@@ -86,6 +92,8 @@ fun SettingsScreen(
     onRequestDeviceAdmin: () -> Unit = {},
     onOpenAppBatterySettings: () -> Unit = {},
     onUpdateParentOwnerName: (String) -> Unit = {},
+    onToggleUninstallProtection: (Boolean) -> Unit = {},
+    onRequestPinUninstall: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val isParentRemote = guardState.deviceRole == DeviceRole.PARENT_REMOTE
@@ -142,7 +150,8 @@ fun SettingsScreen(
                     )
                     Text(
                         text = "• Máy này không bao giờ bật VPN, không đếm giờ và không tự khóa khi TV hết giờ xem.\n" +
-                            "• Toàn bộ lệnh Bật Trẻ em, Gia đình, Cấp thêm giờ, Tắt TV được thực hiện ở tab Điều khiển TV.",
+                            "• Toàn bộ lệnh Bật Trẻ em, Gia đình, Cấp thêm giờ, Tắt TV được thực hiện ở tab Điều khiển TV.\n" +
+                            "• Khóa mật khẩu chống gỡ chỉ áp dụng trên TV (cài đặt trong Cài đặt trên TV); bạn có thể gỡ ứng dụng trên điện thoại bình thường bất cứ lúc nào.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -345,7 +354,79 @@ fun SettingsScreen(
                         .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
                         .testTag("settings_battery_unrestricted_button")
                 ) {
-                    Text("Mở Cài đặt App (Tắt Tiết kiệm pin để giữ khóa chạy nền)")
+                    Text(
+                        if (guardState.isIgnoringBatteryOptimizations) {
+                            "Đã tắt Tiết kiệm pin (Mở Cài đặt App nếu cần)"
+                        } else {
+                            "Mở Cài đặt App (Tắt Tiết kiệm pin để giữ khóa chạy nền)"
+                        }
+                    )
+                }
+            }
+        }
+
+        // Anti-Junk-Cleaner Self-Healing Card
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("settings_anti_cleaner_card"),
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(semantic.kidsSafeContainer),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Security,
+                            contentDescription = "Chống bị Dọn rác TV tắt app",
+                            tint = semantic.kidsSafe
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Chống bị \"Dọn rác / Tăng tốc TV\" tắt app",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = if (guardState.isIgnoringBatteryOptimizations) {
+                                "Đã bật tự hồi sinh nền + Đã miễn tối ưu pin"
+                            } else {
+                                "Đã bật tự hồi sinh nền (nên tắt thêm Tiết kiệm pin để ổn định nhất)"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (guardState.isIgnoringBatteryOptimizations) semantic.kidsSafe else semantic.warning
+                        )
+                    }
+                }
+                Text(
+                    text = "• KidShield TV tự động bật lại sau ~1–20 giây nếu trình Dọn RAM đóng ứng dụng nền, và lưu thời gian xem mỗi 5 giây.\n" +
+                        "• Lưu ý quan trọng: Nếu trình Dọn rác trên TV \"Buộc dừng\" (force-stop) hẳn app, Android sẽ khóa mọi lệnh tự chạy cho tới khi mở lại app. Hãy vào Quản lý TV / Dọn rác → thêm KidShield TV vào Danh sách trắng (Khóa app) để tránh bị tắt.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FilledTonalButton(
+                    onClick = onOpenAppBatterySettings,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
+                        .testTag("settings_anti_cleaner_open_app_info")
+                ) {
+                    Text("Mở thông tin App (Tắt tối ưu pin / Kiểm tra tự khởi động)")
                 }
             }
         }
@@ -623,7 +704,153 @@ fun SettingsScreen(
             }
         }
 
+        UninstallProtectionCard(
+            guardState = guardState,
+            onToggleUninstallProtection = onToggleUninstallProtection,
+            onRequestDeviceAdmin = onRequestDeviceAdmin,
+            onRequestPinUninstall = onRequestPinUninstall
+        )
+
         AppVersionInfoCard(ownerName = guardState.parentOwnerName)
+    }
+}
+
+@Composable
+private fun UninstallProtectionCard(
+    guardState: GuardState,
+    onToggleUninstallProtection: (Boolean) -> Unit,
+    onRequestDeviceAdmin: () -> Unit,
+    onRequestPinUninstall: () -> Unit
+) {
+    val semantic = LocalKidShieldColors.current
+    val isProtected = guardState.uninstallProtectionEnabled
+    val isHardwareLocked = isProtected && guardState.isDeviceAdminActive
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_uninstall_protection_card"),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 2.dp
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            when {
+                                isHardwareLocked -> semantic.kidsSafeContainer
+                                isProtected -> semantic.warningContainer
+                                else -> MaterialTheme.colorScheme.surfaceVariant
+                            }
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Security,
+                        contentDescription = "Khóa chống gỡ ứng dụng bằng mật khẩu",
+                        tint = when {
+                            isHardwareLocked -> semantic.kidsSafe
+                            isProtected -> semantic.warning
+                            else -> MaterialTheme.colorScheme.primary
+                        }
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Mật khẩu xác nhận khi gỡ ứng dụng trên TV",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = when {
+                            isHardwareLocked ->
+                                "Đang bật trên TV (dùng chung PIN 8 số chuyển chế độ) — Hệ thống chặn nút Gỡ cài đặt và đòi nhập PIN khi muốn gỡ"
+                            isProtected ->
+                                "Đã bật sẵn khóa bằng PIN 8 số chuyển chế độ trên TV (hãy kích hoạt thêm Quản trị thiết bị bên dưới để Android TV khóa cứng nút Gỡ)"
+                            else ->
+                                "Chưa bật — Gạt nút bên dưới để dùng chung mã PIN 8 số chuyển chế độ làm mật khẩu chống gỡ app trên TV"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = when {
+                            isHardwareLocked -> semantic.kidsSafe
+                            isProtected -> semantic.warning
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+            }
+
+            if (guardState.lastUnauthorizedDisableAttemptMillis > 0L) {
+                val timeLabel = remember(guardState.lastUnauthorizedDisableAttemptMillis) {
+                    SimpleDateFormat("HH:mm dd/MM", Locale.getDefault())
+                        .format(Date(guardState.lastUnauthorizedDisableAttemptMillis))
+                }
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = semantic.warningContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Cảnh báo: Có người vừa thử tắt quyền chống gỡ trên TV trong Cài đặt hệ thống lúc $timeLabel khi chưa nhập PIN.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = semantic.warning,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            SettingToggleRow(
+                icon = Icons.Default.Lock,
+                title = "Khóa chống gỡ trên TV bằng PIN 8 số",
+                subtitle = if (isProtected) {
+                    "Tự dùng chung mã PIN 8 số chuyển chế độ Trẻ em / Gia đình — tắt khóa hoặc gỡ app trên TV đều phải nhập đúng PIN này"
+                } else {
+                    "Bật để dùng chung mã PIN 8 số chuyển chế độ làm mật khẩu xác nhận khi gỡ KidShield TV trên TV"
+                },
+                checked = isProtected,
+                onCheckedChange = onToggleUninstallProtection,
+                testTag = "toggle_uninstall_protection"
+            )
+
+            if (isProtected && !guardState.isDeviceAdminActive) {
+                FilledTonalButton(
+                    onClick = onRequestDeviceAdmin,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
+                        .testTag("settings_enable_uninstall_admin_button")
+                ) {
+                    Text("Kích hoạt Quản trị thiết bị để khóa nút Gỡ Android")
+                }
+            }
+
+            OutlinedButton(
+                onClick = onRequestPinUninstall,
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = MaterialTheme.colorScheme.error
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .tvFocusHighlight(shape = RoundedCornerShape(25.dp))
+                    .testTag("settings_pin_uninstall_app_button")
+            ) {
+                Icon(Icons.Default.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Gỡ cài đặt ứng dụng (Xác nhận PIN 8 số)")
+            }
+        }
     }
 }
 

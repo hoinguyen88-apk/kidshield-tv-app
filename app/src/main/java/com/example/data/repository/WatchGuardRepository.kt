@@ -102,6 +102,28 @@ class WatchGuardRepository(
         _guardState.value = _guardState.value.copy(isOverlayPermissionGranted = granted)
     }
 
+    fun refreshBatteryOptimizationState() {
+        _guardState.value = _guardState.value.copy(
+            isIgnoringBatteryOptimizations = checkIgnoringBatteryOptimizations()
+        )
+    }
+
+    private fun checkIgnoringBatteryOptimizations(): Boolean {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+            runCatching { pm.isIgnoringBatteryOptimizations(context.packageName) }.getOrDefault(false)
+        } else {
+            true
+        }
+    }
+
+    suspend fun flushRemainingSecondsNow() = mutex.withLock {
+        if (prefs.deviceRole == DeviceRole.TV_GUARD) {
+            prefs.kidsRemainingSeconds = cachedKidsRemainingSeconds
+            ticksSinceLastRemainingFlush = 0
+        }
+    }
+
     suspend fun onTick() {
         mutex.withLock {
             val nowMillis = System.currentTimeMillis()
@@ -118,6 +140,11 @@ class WatchGuardRepository(
                 prefs.isTimerPaused = false
                 prefs.isTvStandbyBlackout = false
                 prefs.isAudioMutedByLockout = false
+                if (prefs.uninstallProtectionEnabled) {
+                    prefs.uninstallProtectionEnabled = false
+                }
+                TvPowerController.removeDeviceAdmin(context)
+                com.example.service.GuardWatchdogScheduler.cancelAll(context)
                 BreakUnlockAlarmScheduler.cancel(context)
                 KidShieldVpnService.stopBlock(context)
                 publishStateLocked(
@@ -226,7 +253,7 @@ class WatchGuardRepository(
                             remaining -= 1
                             cachedKidsRemainingSeconds = remaining
                             ticksSinceLastRemainingFlush += 1
-                            if (ticksSinceLastRemainingFlush >= 15 || remaining <= 0) {
+                            if (ticksSinceLastRemainingFlush >= 5 || remaining <= 0) {
                                 prefs.kidsRemainingSeconds = remaining
                                 ticksSinceLastRemainingFlush = 0
                             }
@@ -299,6 +326,11 @@ class WatchGuardRepository(
             prefs.isTimerPaused = false
             prefs.isTvStandbyBlackout = false
             prefs.isAudioMutedByLockout = false
+            if (prefs.uninstallProtectionEnabled) {
+                prefs.uninstallProtectionEnabled = false
+            }
+            TvPowerController.removeDeviceAdmin(context)
+            com.example.service.GuardWatchdogScheduler.cancelAll(context)
             BreakUnlockAlarmScheduler.cancel(context)
             KidShieldVpnService.stopBlock(context)
             publishStateLocked(
@@ -453,6 +485,10 @@ class WatchGuardRepository(
         )
         prefs.failedPinAttempts = 0
         prefs.pinCooldownUntilMillis = 0L
+        if (!wasConfigured && prefs.isTvDevice && prefs.deviceRole == DeviceRole.TV_GUARD) {
+            prefs.uninstallProtectionEnabled = true
+            prefs.uninstallAuthorizedUntilMillis = 0L
+        }
         isParentUnlockedInApp = true
         persistSecurityVaultToRoomLocked()
         refreshSnapshotLocked()
@@ -665,6 +701,49 @@ class WatchGuardRepository(
         prefs.parentOwnerName = name
         persistSecurityVaultToRoomLocked()
         refreshSnapshotLocked()
+    }
+
+    suspend fun setUninstallProtectionEnabled(enabled: Boolean) = mutex.withLock {
+        if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) {
+            prefs.uninstallProtectionEnabled = false
+            TvPowerController.removeDeviceAdmin(context)
+            refreshSnapshotLocked()
+            return@withLock
+        }
+        prefs.uninstallProtectionEnabled = enabled
+        if (!enabled) {
+            prefs.uninstallAuthorizedUntilMillis = System.currentTimeMillis() + UNINSTALL_AUTH_WINDOW_MS
+            TvPowerController.removeDeviceAdmin(context)
+        } else {
+            prefs.uninstallAuthorizedUntilMillis = 0L
+        }
+        persistSecurityVaultToRoomLocked()
+        refreshSnapshotLocked()
+    }
+
+    suspend fun preparePinVerifiedUninstall() = mutex.withLock {
+        prefs.uninstallAuthorizedUntilMillis = System.currentTimeMillis() + UNINSTALL_AUTH_WINDOW_MS
+        prefs.uninstallProtectionEnabled = false
+        TvPowerController.removeDeviceAdmin(context)
+        com.example.service.GuardWatchdogScheduler.cancelAll(context)
+        if (prefs.isTvDevice && prefs.deviceRole == DeviceRole.TV_GUARD) {
+            prefs.activeMode = WatchMode.FAMILY
+            prefs.isTvStandbyBlackout = false
+            prefs.isTimerPaused = false
+            prefs.isKidsLockedOut = false
+            prefs.lockReason = LockReason.NONE
+            isParentUnlockedInApp = true
+            onExitedLockoutEffectsLocked()
+            WatchGuardForegroundService.stop(context)
+        }
+        persistSecurityVaultToRoomLocked()
+        refreshSnapshotLocked()
+    }
+
+    fun recordUnauthorizedDisableAttempt() {
+        val now = System.currentTimeMillis()
+        prefs.lastUnauthorizedDisableAttemptMillis = now
+        _guardState.value = _guardState.value.copy(lastUnauthorizedDisableAttemptMillis = now)
     }
 
     fun saveLastRemoteTv(host: String, port: Int, pairToken: String = "") {
@@ -898,7 +977,10 @@ class WatchGuardRepository(
             pinChangeCount = prefs.pinChangeCount,
             lastPinChangedAtMillis = prefs.lastPinChangedAtMillis,
             lastPinChangedSource = prefs.lastPinChangedSource,
-            parentOwnerName = prefs.parentOwnerName
+            parentOwnerName = prefs.parentOwnerName,
+            uninstallProtectionEnabled = isTvGuard && prefs.uninstallProtectionEnabled,
+            lastUnauthorizedDisableAttemptMillis = if (isTvGuard) prefs.lastUnauthorizedDisableAttemptMillis else 0L,
+            isIgnoringBatteryOptimizations = checkIgnoringBatteryOptimizations()
         )
     }
 
@@ -969,7 +1051,10 @@ class WatchGuardRepository(
             pinChangeCount = prefs.pinChangeCount,
             lastPinChangedAtMillis = prefs.lastPinChangedAtMillis,
             lastPinChangedSource = prefs.lastPinChangedSource,
-            parentOwnerName = prefs.parentOwnerName
+            parentOwnerName = prefs.parentOwnerName,
+            uninstallProtectionEnabled = isTvGuard && prefs.uninstallProtectionEnabled,
+            lastUnauthorizedDisableAttemptMillis = if (isTvGuard) prefs.lastUnauthorizedDisableAttemptMillis else 0L,
+            isIgnoringBatteryOptimizations = checkIgnoringBatteryOptimizations()
         )
     }
 
@@ -1065,5 +1150,6 @@ class WatchGuardRepository(
     companion object {
         private const val MAX_FAILED_ATTEMPTS = 5
         private const val COOLDOWN_MILLIS = 30_000L
+        private const val UNINSTALL_AUTH_WINDOW_MS = 120_000L
     }
 }

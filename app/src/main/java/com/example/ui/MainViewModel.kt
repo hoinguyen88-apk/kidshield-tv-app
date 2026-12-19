@@ -34,6 +34,10 @@ enum class PinAction {
     VERIFY_OPEN_SETTINGS,
     VERIFY_CHANGE_PIN,
     VERIFY_WAKE_LOCAL_TV,
+    VERIFY_ENABLE_UNINSTALL_LOCK,
+    VERIFY_DISABLE_UNINSTALL_LOCK,
+    VERIFY_UNINSTALL_APP,
+    VERIFY_UNINSTALL_ADMIN_GUARD,
     REMOTE_SWITCH_FAMILY,
     REMOTE_SWITCH_KIDS,
     REMOTE_GRANT_1H,
@@ -54,6 +58,7 @@ enum class PinStep {
 data class PinModalState(
     val isVisible: Boolean = false,
     val action: PinAction = PinAction.VERIFY_TO_FAMILY,
+    val pendingPostSetupAction: PinAction? = null,
     val step: PinStep = PinStep.ENTER_CURRENT,
     val enteredInput: String = "",
     val pendingNewPin: String = "",
@@ -69,6 +74,7 @@ data class PinModalState(
 data class PhoneRemoteUiState(
     val discoveredTvs: List<DiscoveredTvDevice> = emptyList(),
     val isScanning: Boolean = false,
+    val scanDiagnosticHint: String = "",
     val manualHost: String = "",
     val manualPort: String = "8745",
     val pairingCodeInput: String = "",
@@ -104,6 +110,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _statusBannerMessage = MutableStateFlow<String?>(null)
     val statusBannerMessage: StateFlow<String?> = _statusBannerMessage.asStateFlow()
+
+    private val _requestDeviceAdminEnable = MutableStateFlow(false)
+    val requestDeviceAdminEnable: StateFlow<Boolean> = _requestDeviceAdminEnable.asStateFlow()
+
+    private val _launchSystemUninstall = MutableStateFlow(false)
+    val launchSystemUninstall: StateFlow<Boolean> = _launchSystemUninstall.asStateFlow()
 
     private val _phoneRemoteState = MutableStateFlow(
         PhoneRemoteUiState(
@@ -158,8 +170,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repository.refreshDeviceAdminState()
     }
 
+    fun consumeDeviceAdminEnableRequest() {
+        _requestDeviceAdminEnable.value = false
+    }
+
+    fun consumeSystemUninstallLaunch() {
+        _launchSystemUninstall.value = false
+    }
+
+    fun requestToggleUninstallProtection(enable: Boolean) {
+        if (!guardState.value.isTvDevice || guardState.value.deviceRole != DeviceRole.TV_GUARD) {
+            _statusBannerMessage.value = "Khóa mật khẩu chống gỡ chỉ áp dụng trên TV — trên điện thoại có thể gỡ bình thường."
+            return
+        }
+        if (enable) {
+            requestPinAction(PinAction.VERIFY_ENABLE_UNINSTALL_LOCK)
+        } else {
+            requestPinAction(PinAction.VERIFY_DISABLE_UNINSTALL_LOCK)
+        }
+    }
+
+    fun requestPinVerifiedUninstall() {
+        if (!guardState.value.isTvDevice || guardState.value.deviceRole != DeviceRole.TV_GUARD) {
+            _launchSystemUninstall.value = true
+            return
+        }
+        requestPinAction(PinAction.VERIFY_UNINSTALL_APP)
+    }
+
     fun refreshOverlayPermission() {
         repository.refreshOverlayPermissionState()
+    }
+
+    fun refreshBatteryOptimization() {
+        repository.refreshBatteryOptimizationState()
     }
 
     fun triggerImmediateTick() {
@@ -175,9 +219,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         discoveryJob?.cancel()
         val savedHost = repository.guardState.value.lastRemoteTvHost
         val savedPort = repository.guardState.value.lastRemoteTvPort
-        if (_phoneRemoteState.value.manualHost.isBlank()) {
-            _phoneRemoteState.update { it.copy(manualHost = remoteClient.getLocalSubnetPrefix()) }
-        }
         _phoneRemoteState.update {
             it.copy(
                 isScanning = true,
@@ -195,8 +236,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         discoveryJob = viewModelScope.launch {
+            val subnetHint = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                remoteClient.getScannedSubnetSummary()
+            }
+            val suggestedPrefix = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                remoteClient.getLocalSubnetPrefix()
+            }
+            _phoneRemoteState.update { current ->
+                current.copy(
+                    scanDiagnosticHint = subnetHint,
+                    manualHost = current.manualHost.ifBlank { suggestedPrefix }
+                )
+            }
             val timeoutGuard = launch {
-                delay(8000L)
+                delay(20000L)
                 _phoneRemoteState.update { it.copy(isScanning = false) }
             }
             remoteClient.discoverTvsCombined(
@@ -208,12 +261,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             ).collect { devices ->
                 _phoneRemoteState.update { it.copy(discoveredTvs = devices) }
-                if (!autoConnectSuppressed &&
+                val currentRemote = _phoneRemoteState.value
+                val shouldAutoConnect = !autoConnectSuppressed &&
                     devices.size == 1 &&
-                    _phoneRemoteState.value.connectedHost == null
-                ) {
+                    (currentRemote.connectedHost == null ||
+                        (forceAutoConnect && currentRemote.connectionError != null))
+                if (shouldAutoConnect) {
                     val onlyTv = devices.first()
-                    if (!_phoneRemoteState.value.isConnecting || onlyTv.host != savedHost) {
+                    if (!currentRemote.isConnecting || onlyTv.host != savedHost) {
                         connectAttemptJob?.cancel()
                         connectAttemptJob = connectToTvJob(onlyTv.host, onlyTv.port, silentOnFailure = true)
                     }
@@ -583,11 +638,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun openPinDialog(action: PinAction, isRemoteAction: Boolean) {
         val currentGuard = guardState.value
-        val actualAction = if (!isRemoteAction && !currentGuard.isPinConfigured) {
-            PinAction.SETUP_INITIAL
-        } else {
-            action
-        }
+        val needsInitialSetup = !isRemoteAction && !currentGuard.isPinConfigured
+        val actualAction = if (needsInitialSetup) PinAction.SETUP_INITIAL else action
+        val followUpAction = if (needsInitialSetup && action != PinAction.SETUP_INITIAL) action else null
         val step = if (actualAction == PinAction.SETUP_INITIAL || actualAction == PinAction.REMOTE_RESET_PIN) {
             PinStep.SETUP_NEW
         } else {
@@ -603,6 +656,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _pinModalState.value = PinModalState(
             isVisible = true,
             action = actualAction,
+            pendingPostSetupAction = followUpAction,
             step = step,
             enteredInput = "",
             pendingNewPin = "",
@@ -762,15 +816,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                             }
                         } else {
+                            val deviceLabel = if (guardState.value.isTvDevice) "trên TV" else "trên Điện thoại"
                             val source = if (modal.action == PinAction.SETUP_INITIAL) {
-                                "Thiết lập lần đầu trên TV"
+                                "Thiết lập lần đầu $deviceLabel"
                             } else {
-                                "Đổi PIN trên TV"
+                                "Đổi PIN $deviceLabel"
                             }
                             repository.setupPin(pin, source = source)
                             _pinModalState.value = PinModalState(isVisible = false)
-                            _statusBannerMessage.value = "Đã thiết lập mã PIN 8 số mã hóa thành công"
-                            executePostVerificationAction(modal.action)
+                            val targetAction = modal.pendingPostSetupAction ?: modal.action
+                            val isInitialTvSetup = modal.action == PinAction.SETUP_INITIAL &&
+                                guardState.value.isTvDevice &&
+                                guardState.value.deviceRole == DeviceRole.TV_GUARD &&
+                                targetAction != PinAction.VERIFY_UNINSTALL_APP
+                            if (isInitialTvSetup) {
+                                _statusBannerMessage.value =
+                                    "Đã tạo PIN 8 số — dùng chung cho chuyển chế độ & khóa chống gỡ trên TV"
+                                if (!com.example.service.TvPowerController.isDeviceAdminActive(app)) {
+                                    _requestDeviceAdminEnable.value = true
+                                }
+                            } else {
+                                _statusBannerMessage.value = "Đã thiết lập mã PIN 8 số mã hóa thành công"
+                            }
+                            executePostVerificationAction(targetAction)
                         }
                     } else {
                         val nonce = PinCryptoHelper.generateSessionNonce()
@@ -985,6 +1053,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             PinAction.VERIFY_WAKE_LOCAL_TV -> {
                 repository.wakeTvFromStandby()
                 _statusBannerMessage.value = "Đã mở lại màn hình TV"
+            }
+            PinAction.VERIFY_ENABLE_UNINSTALL_LOCK -> {
+                if (guardState.value.isTvDevice && guardState.value.deviceRole == DeviceRole.TV_GUARD) {
+                    repository.setUninstallProtectionEnabled(true)
+                    if (!com.example.service.TvPowerController.isDeviceAdminActive(app)) {
+                        _requestDeviceAdminEnable.value = true
+                        _statusBannerMessage.value = "Đã bật khóa PIN chống gỡ trên TV — hãy cấp thêm quyền Quản trị thiết bị để khóa nút Gỡ hệ thống"
+                    } else {
+                        _statusBannerMessage.value = "Đã bật Khóa chống gỡ ứng dụng trên TV bằng mật khẩu PIN 8 số"
+                    }
+                }
+            }
+            PinAction.VERIFY_DISABLE_UNINSTALL_LOCK -> {
+                repository.setUninstallProtectionEnabled(false)
+                _statusBannerMessage.value = "Đã tắt Khóa chống gỡ ứng dụng trên TV (có thể gỡ trong 2 phút)"
+            }
+            PinAction.VERIFY_UNINSTALL_APP -> {
+                repository.preparePinVerifiedUninstall()
+                _launchSystemUninstall.value = true
+            }
+            PinAction.VERIFY_UNINSTALL_ADMIN_GUARD -> {
+                _statusBannerMessage.value = "Đã xác nhận PIN 8 số — nếu muốn gỡ ứng dụng, hãy dùng nút 'Gỡ cài đặt' trong Cài đặt"
             }
             else -> Unit
         }

@@ -79,11 +79,31 @@ class WatchGuardForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val repo = (application as KidShieldApp).repository
+        val app = application as KidShieldApp
+        val repo = app.repository
+        val prefs = app.preferences
+        if (intent?.action == ACTION_STOP_GUARD) {
+            stopRequested = true
+            isServiceRunning = false
+            GuardWatchdogScheduler.cancelAll(this)
+            mainHandler.post { lockOverlayController?.hide() }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         val initialState = repo.guardState.value
         startForeground(NOTIF_ID, buildNotification(initialState))
 
         if (!initialState.isTvDevice || initialState.deviceRole != DeviceRole.TV_GUARD) {
+            stopRequested = true
+            isServiceRunning = false
+            GuardWatchdogScheduler.cancelAll(this)
             KidShieldVpnService.stopBlock(this)
             mainHandler.post { lockOverlayController?.hide() }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -96,10 +116,15 @@ class WatchGuardForegroundService : Service() {
             return START_NOT_STICKY
         }
 
+        stopRequested = false
+        isServiceRunning = true
+        if (!prefs.isUninstallAuthorizedNow()) {
+            GuardWatchdogScheduler.ensureAllArmed(this)
+        }
+
         if (intent?.action == ACTION_SYNC_OVERLAY_ONLY) {
             syncVpnBlockState(initialState)
             syncOverlayOnMainThread(initialState, forceImmediateBringToFront = true)
-            return START_STICKY
         }
 
         if (tvRemoteServer == null) {
@@ -123,6 +148,9 @@ class WatchGuardForegroundService : Service() {
                     syncRemoteServerState(state, repo)
                     if (tickCount % 5 == 0 || lastBlockedState != state.isNetworkBlocked) {
                         updateNotification(state)
+                    }
+                    if (tickCount % 20 == 0 && !prefs.isUninstallAuthorizedNow()) {
+                        GuardWatchdogScheduler.ensureAllArmed(this@WatchGuardForegroundService)
                     }
                     tickCount += 1
                     delay(1000L)
@@ -259,7 +287,44 @@ class WatchGuardForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val app = application as? KidShieldApp
+        val prefs = app?.preferences ?: GuardPreferences(this)
+        if (app != null) {
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching { app.repository.flushRemainingSecondsNow() }
+            }
+        }
+        if (!stopRequested &&
+            prefs.isTvDevice &&
+            prefs.deviceRole == DeviceRole.TV_GUARD &&
+            !prefs.isUninstallAuthorizedNow()
+        ) {
+            GuardWatchdogScheduler.ensureJobScheduled(this)
+            GuardWatchdogScheduler.scheduleRestartAlarm(this, GuardWatchdogScheduler.DEFAULT_RESTART_DELAY_MS)
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        isServiceRunning = false
+        val app = application as? KidShieldApp
+        val prefs = app?.preferences ?: GuardPreferences(this)
+        if (app != null) {
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching { app.repository.flushRemainingSecondsNow() }
+            }
+        }
+        val shouldRestart = !stopRequested &&
+            prefs.isTvDevice &&
+            prefs.deviceRole == DeviceRole.TV_GUARD &&
+            !prefs.isUninstallAuthorizedNow()
+
+        if (shouldRestart) {
+            GuardWatchdogScheduler.ensureJobScheduled(this)
+            GuardWatchdogScheduler.scheduleRestartAlarm(this, GuardWatchdogScheduler.DEFAULT_RESTART_DELAY_MS)
+        }
+
         if (screenStateReceiverRegistered) {
             runCatching { unregisterReceiver(screenStateReceiver) }
             screenStateReceiverRegistered = false
@@ -276,29 +341,49 @@ class WatchGuardForegroundService : Service() {
         private const val CHANNEL_ID = "kidshield_guard_channel"
         private const val NOTIF_ID = 4201
         private const val ACTION_SYNC_OVERLAY_ONLY = "com.example.action.SYNC_OVERLAY_ONLY"
+        private const val ACTION_STOP_GUARD = "com.example.action.STOP_GUARD"
+
+        @Volatile
+        var isServiceRunning: Boolean = false
+            private set
+
+        @Volatile
+        private var stopRequested: Boolean = false
 
         private fun resolvePreferences(context: Context): GuardPreferences {
             return (context.applicationContext as? KidShieldApp)?.preferences ?: GuardPreferences(context)
         }
 
-        fun ensureRunning(context: Context) {
+        fun ensureRunning(context: Context): Boolean {
             val prefs = resolvePreferences(context)
             if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) {
                 KidShieldVpnService.stopBlock(context)
+                GuardWatchdogScheduler.cancelAll(context)
                 stop(context)
-                return
+                return false
             }
+            if (prefs.isUninstallAuthorizedNow()) {
+                return false
+            }
+            stopRequested = false
+            GuardWatchdogScheduler.ensureJobScheduled(context)
             val intent = Intent(context, WatchGuardForegroundService::class.java)
-            ContextCompat.startForegroundService(context, intent)
+            return runCatching {
+                ContextCompat.startForegroundService(context, intent)
+                true
+            }.getOrDefault(false)
         }
 
         fun syncOverlayImmediately(context: Context) {
             val prefs = resolvePreferences(context)
             if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) {
                 KidShieldVpnService.stopBlock(context)
+                GuardWatchdogScheduler.cancelAll(context)
                 stop(context)
                 return
             }
+            if (prefs.isUninstallAuthorizedNow()) return
+            stopRequested = false
             val intent = Intent(context, WatchGuardForegroundService::class.java).apply {
                 action = ACTION_SYNC_OVERLAY_ONLY
             }
@@ -320,6 +405,8 @@ class WatchGuardForegroundService : Service() {
         }
 
         fun stop(context: Context) {
+            stopRequested = true
+            isServiceRunning = false
             runCatching { context.stopService(Intent(context, WatchGuardForegroundService::class.java)) }
         }
     }
