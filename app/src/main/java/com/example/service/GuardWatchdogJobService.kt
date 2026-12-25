@@ -31,6 +31,12 @@ class GuardWatchdogJobService : JobService() {
                     val state = app.repository.guardState.value
                     if (state.isNetworkBlocked && state.isVpnPermissionGranted && !KidShieldVpnService.isBlockingActive) {
                         KidShieldVpnService.startBlock(appContext)
+                    } else if (!state.isNetworkBlocked &&
+                        (KidShieldVpnService.isBlockingActive ||
+                            KidShieldVpnService.hasOpenTunnel() ||
+                            KidShieldVpnService.hasActiveSystemVpn(appContext))
+                    ) {
+                        KidShieldVpnService.stopBlock(appContext)
                     }
                 }
                 WatchGuardForegroundService.ensureRunning(appContext)

@@ -49,12 +49,22 @@ class WatchGuardForegroundService : Service() {
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val action = intent?.action ?: return
-            if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT) {
-                val app = application as? KidShieldApp ?: return
-                val state = app.repository.guardState.value
-                if (!state.isTvDevice || state.deviceRole != DeviceRole.TV_GUARD) return
-                syncVpnBlockState(state)
-                syncOverlayOnMainThread(state, forceImmediateBringToFront = true)
+            val app = application as? KidShieldApp ?: return
+            when (action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    scope.launch {
+                        runCatching { app.repository.flushRemainingSecondsNow() }
+                    }
+                }
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                    scope.launch {
+                        app.repository.onTvWakeFromStandby()
+                        val state = app.repository.guardState.value
+                        if (!state.isTvDevice || state.deviceRole != DeviceRole.TV_GUARD) return@launch
+                        syncVpnBlockState(state)
+                        syncOverlayOnMainThread(state, forceImmediateBringToFront = true)
+                    }
+                }
             }
         }
     }
@@ -64,6 +74,7 @@ class WatchGuardForegroundService : Service() {
         ensureChannel()
         lockOverlayController = TvLockOverlayController(this)
         val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
         }
@@ -123,8 +134,12 @@ class WatchGuardForegroundService : Service() {
         }
 
         if (intent?.action == ACTION_SYNC_OVERLAY_ONLY) {
-            syncVpnBlockState(initialState)
-            syncOverlayOnMainThread(initialState, forceImmediateBringToFront = true)
+            scope.launch {
+                repo.onTick()
+                val latestState = repo.guardState.value
+                syncVpnBlockState(latestState)
+                syncOverlayOnMainThread(latestState, forceImmediateBringToFront = true)
+            }
         }
 
         if (tvRemoteServer == null) {
@@ -172,7 +187,11 @@ class WatchGuardForegroundService : Service() {
 
     private fun syncVpnBlockState(state: GuardState) {
         if (!state.isTvDevice || state.deviceRole == DeviceRole.PARENT_REMOTE) {
-            if (lastBlockedState == null || KidShieldVpnService.isBlockingActive || lastBlockedState == true) {
+            if (lastBlockedState == null ||
+                KidShieldVpnService.isBlockingActive ||
+                KidShieldVpnService.hasOpenTunnel() ||
+                lastBlockedState == true
+            ) {
                 KidShieldVpnService.stopBlock(this)
             }
             lastBlockedState = false
@@ -185,7 +204,11 @@ class WatchGuardForegroundService : Service() {
                 KidShieldVpnService.startBlock(this)
             }
         } else {
-            if (lastBlockedState != false || KidShieldVpnService.isBlockingActive) {
+            if (lastBlockedState != false ||
+                KidShieldVpnService.isBlockingActive ||
+                KidShieldVpnService.hasOpenTunnel() ||
+                KidShieldVpnService.hasActiveSystemVpn(this)
+            ) {
                 KidShieldVpnService.stopBlock(this)
             }
         }

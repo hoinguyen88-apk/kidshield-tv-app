@@ -378,6 +378,12 @@ class GuardPreferences @JvmOverloads constructor(
             runtimePrefs.edit().putBoolean(KEY_AUDIO_MUTED_BY_LOCKOUT, value).commit()
         }
 
+    var lastTrustedClockMillis: Long
+        get() = runtimePrefs.getLong(KEY_LAST_TRUSTED_CLOCK_MILLIS, 0L)
+        set(value) {
+            runtimePrefs.edit().putLong(KEY_LAST_TRUSTED_CLOCK_MILLIS, value.coerceAtLeast(0L)).commit()
+        }
+
     private fun migrateLegacySecurityKeysFromRuntimePrefs() {
         val editor = securityPrefs.edit()
         var changed = false
@@ -644,6 +650,7 @@ class GuardPreferences @JvmOverloads constructor(
         private const val KEY_UNINSTALL_PROTECTION_ENABLED = "uninstall_protection_enabled"
         private const val KEY_UNINSTALL_AUTHORIZED_UNTIL_MILLIS = "uninstall_authorized_until_millis"
         private const val KEY_LAST_UNAUTHORIZED_DISABLE_ATTEMPT_MILLIS = "last_unauthorized_disable_attempt_millis"
+        private const val KEY_LAST_TRUSTED_CLOCK_MILLIS = "last_trusted_clock_millis"
 
         private fun generatePairingCode(): String {
             val num = SecureRandom().nextInt(900_000) + 100_000

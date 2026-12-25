@@ -465,5 +465,105 @@ class KidShieldSecurityTest {
         val phoneRepo = WatchGuardRepository(context, phonePrefs, FakeWatchDao())
         assertFalse(phoneRepo.guardState.value.uninstallProtectionEnabled)
     }
+
+    @Test
+    fun `tv reboot clears stale timer pause so tv keeps internet after power cycle`() = runBlocking {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val isCurfew = hour >= GuardPreferences.CURFEW_START_HOUR || hour < GuardPreferences.CURFEW_END_HOUR
+        if (isCurfew) return@runBlocking
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = GuardPreferences(context, forceTvDeviceForTest = true).apply {
+            activeMode = WatchMode.KIDS
+            watchLimitMinutes = 60
+            kidsRemainingSeconds = 2400
+            isKidsLockedOut = false
+            lockReason = LockReason.NONE
+            isTimerPaused = true
+            isTvStandbyBlackout = false
+        }
+        val repo = WatchGuardRepository(context, prefs, FakeWatchDao())
+        repo.onBootCompleted()
+
+        assertFalse(prefs.isTimerPaused)
+        assertFalse(repo.guardState.value.isTimerPaused)
+        assertFalse(repo.guardState.value.isNetworkBlocked)
+    }
+
+    @Test
+    fun `tv wake from standby clears stale pause but keeps remote standby blackout locked`() = runBlocking {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val isCurfew = hour >= GuardPreferences.CURFEW_START_HOUR || hour < GuardPreferences.CURFEW_END_HOUR
+        if (isCurfew) return@runBlocking
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = GuardPreferences(context, forceTvDeviceForTest = true).apply {
+            activeMode = WatchMode.KIDS
+            watchLimitMinutes = 60
+            kidsRemainingSeconds = 2400
+            isKidsLockedOut = false
+            lockReason = LockReason.NONE
+            isTimerPaused = true
+            isTvStandbyBlackout = false
+        }
+        val repo = WatchGuardRepository(context, prefs, FakeWatchDao())
+        repo.onTvWakeFromStandby()
+
+        assertFalse(prefs.isTimerPaused)
+        assertFalse(repo.guardState.value.isNetworkBlocked)
+
+        // When parent explicitly powered off TV remotely, standby wake must remain locked
+        prefs.isTvStandbyBlackout = true
+        prefs.isTimerPaused = true
+        repo.onTvWakeFromStandby()
+
+        assertTrue(prefs.isTimerPaused)
+        assertTrue(repo.guardState.value.isTvStandbyBlackout)
+        assertTrue(repo.guardState.value.isNetworkBlocked)
+    }
+
+    @Test
+    fun `clock rollback clears false bedtime curfew and far-future break timestamp is clamped`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val now = System.currentTimeMillis()
+
+        // Clock jumped backward relative to lastTrustedClockMillis (e.g., reset to firmware Build.TIME)
+        val rollbackPrefs = GuardPreferences(context, forceTvDeviceForTest = true).apply {
+            activeMode = WatchMode.KIDS
+            kidsRemainingSeconds = 3000
+            isKidsLockedOut = true
+            lockReason = LockReason.BEDTIME_CURFEW
+            isTimerPaused = false
+            isTvStandbyBlackout = false
+            lastTrustedClockMillis = now + 365L * 24 * 60 * 60 * 1000L
+        }
+        val rollbackRepo = WatchGuardRepository(context, rollbackPrefs, FakeWatchDao())
+        rollbackRepo.onTick()
+
+        assertFalse(rollbackPrefs.isKidsLockedOut)
+        assertEquals(LockReason.NONE, rollbackRepo.guardState.value.lockReason)
+        assertFalse(rollbackRepo.guardState.value.isNetworkBlocked)
+
+        // Far-future corrupted breakUnlockAtMillis gets clamped back to configured break duration
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val isCurfew = hour >= GuardPreferences.CURFEW_START_HOUR || hour < GuardPreferences.CURFEW_END_HOUR
+        if (!isCurfew) {
+            val clampPrefs = GuardPreferences(context, forceTvDeviceForTest = true).apply {
+                activeMode = WatchMode.KIDS
+                watchLimitMinutes = 60
+                breakDurationMinutes = 60
+                kidsRemainingSeconds = 0
+                isKidsLockedOut = true
+                lockReason = LockReason.ONE_HOUR_LIMIT
+                breakUnlockAtMillis = now + 7L * 24 * 60 * 60 * 1000L
+                lastTrustedClockMillis = 0L
+            }
+            val clampRepo = WatchGuardRepository(context, clampPrefs, FakeWatchDao())
+            clampRepo.onTick()
+
+            val maxExpected = now + (clampPrefs.breakDurationSeconds + 120) * 1000L
+            assertTrue(clampPrefs.breakUnlockAtMillis in 1..maxExpected)
+        }
+    }
 }
 

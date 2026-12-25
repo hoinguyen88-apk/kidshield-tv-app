@@ -59,6 +59,9 @@ class WatchGuardRepository(
     private var cachedKidsRemainingSeconds: Int = prefs.kidsRemainingSeconds
     private var ticksSinceLastRemainingFlush: Int = 0
 
+    @Volatile
+    private var bootCurfewGraceUntilElapsedMs: Long = 0L
+
     private val _guardState = MutableStateFlow(buildInitialGuardState())
     val guardState: StateFlow<GuardState> = _guardState.asStateFlow()
 
@@ -161,7 +164,12 @@ class WatchGuardRepository(
             }
 
             val hour = cal.get(Calendar.HOUR_OF_DAY)
-            val isCurfew = isCurfewHour(hour)
+            val clockTrusted = isSystemClockTrusted(nowMillis)
+            val inBootGrace = isInBootCurfewGrace()
+            if (clockTrusted && !inBootGrace) {
+                recordTrustedClockIfNeeded(nowMillis)
+            }
+            val isCurfew = clockTrusted && !inBootGrace && isCurfewHour(hour)
 
             val mode = prefs.activeMode
             var remaining = cachedKidsRemainingSeconds
@@ -171,6 +179,16 @@ class WatchGuardRepository(
             var breakUnlockAt = prefs.breakUnlockAtMillis
 
             if (mode == WatchMode.KIDS) {
+                if ((!clockTrusted || inBootGrace) && lockedOut && reason == LockReason.BEDTIME_CURFEW) {
+                    // System clock reset/unsynced after TV power loss -> never block internet/NTP with false curfew
+                    lockedOut = false
+                    reason = LockReason.NONE
+                    breakUnlockAt = 0L
+                    prefs.isKidsLockedOut = false
+                    prefs.lockReason = LockReason.NONE
+                    prefs.breakUnlockAtMillis = 0L
+                    onExitedLockoutEffectsLocked()
+                }
                 if (isCurfew) {
                     if (!lockedOut || reason != LockReason.BEDTIME_CURFEW) {
                         lockedOut = true
@@ -208,7 +226,8 @@ class WatchGuardRepository(
 
                     // Active 1h cooldown break recovery
                     if (lockedOut && reason == LockReason.ONE_HOUR_LIMIT) {
-                        if (breakUnlockAt <= 0L) {
+                        val maxAllowedBreakAt = nowMillis + (prefs.breakDurationSeconds + 60) * 1000L
+                        if (breakUnlockAt <= 0L || breakUnlockAt > maxAllowedBreakAt) {
                             breakUnlockAt = nowMillis + prefs.breakDurationSeconds * 1000L
                             prefs.breakUnlockAtMillis = breakUnlockAt
                             BreakUnlockAlarmScheduler.scheduleBreakEnd(context, breakUnlockAt)
@@ -293,13 +312,50 @@ class WatchGuardRepository(
                 paused = paused,
                 breakUnlockAtMillis = breakUnlockAt
             )
+            if (!_guardState.value.isNetworkBlocked &&
+                (KidShieldVpnService.isBlockingActive || KidShieldVpnService.hasOpenTunnel())
+            ) {
+                KidShieldVpnService.stopBlock(context)
+            }
         }
     }
 
     suspend fun onBootCompleted() {
         mutex.withLock {
+            bootCurfewGraceUntilElapsedMs = android.os.SystemClock.elapsedRealtime() + BOOT_CURFEW_GRACE_MS
             restoreOrEvaluateStateLocked(isBoot = true)
+            if (!_guardState.value.isNetworkBlocked) {
+                KidShieldVpnService.stopBlock(context)
+                TvPowerController.restoreAudioAfterLockout(context, prefs)
+            }
         }
+    }
+
+    suspend fun onSystemTimeChanged() {
+        mutex.withLock {
+            bootCurfewGraceUntilElapsedMs = 0L
+            val nowMillis = System.currentTimeMillis()
+            val cal = Calendar.getInstance().apply { timeInMillis = nowMillis }
+            if (cal.get(Calendar.YEAR) >= MIN_TRUSTED_YEAR &&
+                (android.os.Build.TIME <= 0L || nowMillis >= android.os.Build.TIME)
+            ) {
+                prefs.lastTrustedClockMillis = nowMillis
+            }
+        }
+        onTick()
+    }
+
+    suspend fun onTvWakeFromStandby() {
+        mutex.withLock {
+            if (prefs.deviceRole == DeviceRole.TV_GUARD &&
+                !prefs.isTvStandbyBlackout &&
+                !prefs.isKidsLockedOut &&
+                prefs.isTimerPaused
+            ) {
+                prefs.isTimerPaused = false
+            }
+        }
+        onTick()
     }
 
     private suspend fun restoreOrEvaluateStateLocked(isBoot: Boolean) {
@@ -310,10 +366,14 @@ class WatchGuardRepository(
         cachedKidsRemainingSeconds = prefs.kidsRemainingSeconds
         ticksSinceLastRemainingFlush = 0
 
-        watchDao.closeStaleActiveSessions(
-            reason = if (isBoot) "BOOT_LOCKED" else "PAUSED",
-            endedAt = nowMillis
-        )
+        if (prefs.isUserUnlocked) {
+            runCatching {
+                watchDao.closeStaleActiveSessions(
+                    reason = if (isBoot) "BOOT_LOCKED" else "PAUSED",
+                    endedAt = nowMillis
+                )
+            }
+        }
         activeSessionId = -1L
         prefs.activeSessionId = -1L
         activeSessionMode = null
@@ -351,13 +411,24 @@ class WatchGuardRepository(
                 prefs.activeMode = WatchMode.KIDS
                 prefs.isTimerPaused = true
                 isParentUnlockedInApp = false
-            } else if (prefs.lockToKidsOnBoot) {
-                prefs.activeMode = WatchMode.KIDS
-                isParentUnlockedInApp = false
+            } else {
+                // Never strand TV with no internet due to a stale Pause flag from before power-off
+                if (prefs.isTimerPaused) {
+                    prefs.isTimerPaused = false
+                }
+                if (prefs.lockToKidsOnBoot) {
+                    prefs.activeMode = WatchMode.KIDS
+                    isParentUnlockedInApp = false
+                }
             }
         }
 
         val hour = cal.get(Calendar.HOUR_OF_DAY)
+        val clockTrusted = isSystemClockTrusted(nowMillis)
+        val inBootGrace = isInBootCurfewGrace()
+        if (clockTrusted && !inBootGrace) {
+            recordTrustedClockIfNeeded(nowMillis)
+        }
         val mode = prefs.activeMode
         var remaining = prefs.kidsRemainingSeconds
         var lockedOut = prefs.isKidsLockedOut
@@ -365,7 +436,16 @@ class WatchGuardRepository(
         var breakUnlockAt = prefs.breakUnlockAtMillis
 
         if (mode == WatchMode.KIDS) {
-            if (isCurfewHour(hour)) {
+            if ((!clockTrusted || inBootGrace) && lockedOut && reason == LockReason.BEDTIME_CURFEW) {
+                lockedOut = false
+                reason = LockReason.NONE
+                breakUnlockAt = 0L
+                prefs.isKidsLockedOut = false
+                prefs.lockReason = LockReason.NONE
+                prefs.breakUnlockAtMillis = 0L
+                KidShieldVpnService.stopBlock(context)
+            }
+            if (clockTrusted && !inBootGrace && isCurfewHour(hour)) {
                 lockedOut = true
                 reason = LockReason.BEDTIME_CURFEW
                 prefs.isKidsLockedOut = true
@@ -416,7 +496,8 @@ class WatchGuardRepository(
                             BreakUnlockAlarmScheduler.cancel(context)
                         }
                     } else {
-                        if (breakUnlockAt <= 0L) {
+                        val maxAllowedBreakAt = nowMillis + (prefs.breakDurationSeconds + 60) * 1000L
+                        if (breakUnlockAt <= 0L || breakUnlockAt > maxAllowedBreakAt) {
                             breakUnlockAt = nowMillis + prefs.breakDurationSeconds * 1000L
                             prefs.breakUnlockAtMillis = breakUnlockAt
                         }
@@ -842,6 +923,7 @@ class WatchGuardRepository(
     }
 
     private suspend fun ensureAndIncrementSessionLocked(mode: WatchMode, nowMillis: Long) {
+        if (!prefs.isUserUnlocked) return
         if (activeSessionId <= 0L || activeSessionMode != mode) {
             if (activeSessionId > 0L) {
                 closeActiveSessionLocked("SWITCHED_MODE", nowMillis)
@@ -854,7 +936,7 @@ class WatchGuardRepository(
                 durationSeconds = 1,
                 endReason = "ACTIVE"
             )
-            val id = watchDao.insertSession(newSession)
+            val id = runCatching { watchDao.insertSession(newSession) }.getOrNull() ?: return
             activeSessionId = id
             prefs.activeSessionId = id
             activeSessionMode = mode
@@ -862,28 +944,32 @@ class WatchGuardRepository(
         } else {
             activeSessionDurationSeconds += 1
             if (activeSessionDurationSeconds % 10 == 0) {
-                watchDao.getSessionById(activeSessionId)?.let { existing ->
-                    watchDao.updateSession(
-                        existing.copy(
-                            endedAtMillis = nowMillis,
-                            durationSeconds = activeSessionDurationSeconds
+                runCatching {
+                    watchDao.getSessionById(activeSessionId)?.let { existing ->
+                        watchDao.updateSession(
+                            existing.copy(
+                                endedAtMillis = nowMillis,
+                                durationSeconds = activeSessionDurationSeconds
+                            )
                         )
-                    )
+                    }
                 }
             }
         }
     }
 
     private suspend fun closeActiveSessionLocked(reason: String, nowMillis: Long) {
-        if (activeSessionId > 0L) {
-            watchDao.getSessionById(activeSessionId)?.let { existing ->
-                watchDao.updateSession(
-                    existing.copy(
-                        endedAtMillis = nowMillis,
-                        durationSeconds = maxOf(existing.durationSeconds, activeSessionDurationSeconds),
-                        endReason = reason
+        if (prefs.isUserUnlocked && activeSessionId > 0L) {
+            runCatching {
+                watchDao.getSessionById(activeSessionId)?.let { existing ->
+                    watchDao.updateSession(
+                        existing.copy(
+                            endedAtMillis = nowMillis,
+                            durationSeconds = maxOf(existing.durationSeconds, activeSessionDurationSeconds),
+                            endReason = reason
+                        )
                     )
-                )
+                }
             }
         }
         activeSessionId = -1L
@@ -920,8 +1006,9 @@ class WatchGuardRepository(
         val role = prefs.deviceRole
         val isTvGuard = role == DeviceRole.TV_GUARD
         val hour = cal.get(Calendar.HOUR_OF_DAY)
+        val curfewNow = isCurfewActiveNow(cal)
         val secondsUntilCurfew = computeSecondsUntilCurfew(cal)
-        val effectiveRemaining = if (!isTvGuard || isCurfewHour(hour) || lockedOut) {
+        val effectiveRemaining = if (!isTvGuard || curfewNow || lockedOut) {
             0
         } else {
             minOf(remaining, secondsUntilCurfew)
@@ -931,7 +1018,7 @@ class WatchGuardRepository(
         } else {
             0
         }
-        val networkBlocked = isTvGuard && mode == WatchMode.KIDS && (lockedOut || paused || isCurfewHour(hour))
+        val networkBlocked = isTvGuard && mode == WatchMode.KIDS && (lockedOut || paused || curfewNow)
         val vpnGranted = VpnService.prepare(context) == null
         val overlayGranted = TvLockOverlayController.canDrawOverlays(context)
         val cooldownLeft = ((prefs.pinCooldownUntilMillis - nowMillis) / 1000L).toInt().coerceAtLeast(0)
@@ -990,20 +1077,26 @@ class WatchGuardRepository(
         val role = prefs.deviceRole
         val isTvGuard = role == DeviceRole.TV_GUARD
         val hour = cal.get(Calendar.HOUR_OF_DAY)
+        val clockTrusted = isSystemClockTrusted(nowMillis)
+        val inBootGrace = isInBootCurfewGrace()
         val mode = if (isTvGuard) prefs.activeMode else WatchMode.FAMILY
         val remaining = prefs.kidsRemainingSeconds
-        val curfewNow = isCurfewHour(hour)
+        val curfewNow = clockTrusted && !inBootGrace && isCurfewHour(hour)
         val breakUnlockAt = prefs.breakUnlockAtMillis
         val breakElapsed = prefs.isKidsLockedOut &&
             prefs.lockReason == LockReason.ONE_HOUR_LIMIT &&
             breakUnlockAt > 0L &&
             nowMillis >= breakUnlockAt
+        val clearedUnsyncedCurfew = (!clockTrusted || inBootGrace) &&
+            prefs.isKidsLockedOut &&
+            prefs.lockReason == LockReason.BEDTIME_CURFEW
         val locked = isTvGuard &&
             mode == WatchMode.KIDS &&
             !breakElapsed &&
+            !clearedUnsyncedCurfew &&
             (prefs.isKidsLockedOut || curfewNow || remaining <= 0)
         val reason = when {
-            !isTvGuard -> LockReason.NONE
+            !isTvGuard || clearedUnsyncedCurfew -> LockReason.NONE
             mode == WatchMode.KIDS && curfewNow -> LockReason.BEDTIME_CURFEW
             locked && (prefs.lockReason == LockReason.ONE_HOUR_LIMIT || remaining <= 0) -> LockReason.ONE_HOUR_LIMIT
             else -> prefs.lockReason
@@ -1097,11 +1190,39 @@ class WatchGuardRepository(
         )
     }
 
+    private fun isInBootCurfewGrace(): Boolean {
+        val graceUntil = bootCurfewGraceUntilElapsedMs
+        return graceUntil > 0L && android.os.SystemClock.elapsedRealtime() < graceUntil
+    }
+
+    private fun recordTrustedClockIfNeeded(nowMillis: Long) {
+        val prev = prefs.lastTrustedClockMillis
+        if (prev <= 0L || nowMillis - prev >= TRUSTED_CLOCK_SAVE_INTERVAL_MS) {
+            prefs.lastTrustedClockMillis = nowMillis
+        }
+    }
+
+    private fun isSystemClockTrusted(nowMillis: Long): Boolean {
+        val cal = Calendar.getInstance().apply { timeInMillis = nowMillis }
+        if (cal.get(Calendar.YEAR) < MIN_TRUSTED_YEAR) return false
+        if (android.os.Build.TIME > 0L && nowMillis < android.os.Build.TIME) return false
+        val lastTrusted = prefs.lastTrustedClockMillis
+        if (lastTrusted > 0L && nowMillis + CLOCK_ROLLBACK_TOLERANCE_MS < lastTrusted) return false
+        return true
+    }
+
+    private fun isCurfewActiveNow(cal: Calendar): Boolean {
+        return isSystemClockTrusted(cal.timeInMillis) &&
+            !isInBootCurfewGrace() &&
+            isCurfewHour(cal.get(Calendar.HOUR_OF_DAY))
+    }
+
     private fun isCurfewHour(hour24: Int): Boolean {
         return hour24 >= GuardPreferences.CURFEW_START_HOUR || hour24 < GuardPreferences.CURFEW_END_HOUR
     }
 
     private fun computeSecondsUntilCurfew(cal: Calendar): Int {
+        if (!isSystemClockTrusted(cal.timeInMillis) || isInBootCurfewGrace()) return prefs.watchLimitSeconds
         val hour = cal.get(Calendar.HOUR_OF_DAY)
         if (isCurfewHour(hour)) return 0
         val minute = cal.get(Calendar.MINUTE)
@@ -1151,5 +1272,9 @@ class WatchGuardRepository(
         private const val MAX_FAILED_ATTEMPTS = 5
         private const val COOLDOWN_MILLIS = 30_000L
         private const val UNINSTALL_AUTH_WINDOW_MS = 120_000L
+        private const val MIN_TRUSTED_YEAR = 2024
+        private const val BOOT_CURFEW_GRACE_MS = 60_000L
+        private const val CLOCK_ROLLBACK_TOLERANCE_MS = 10 * 60_000L
+        private const val TRUSTED_CLOCK_SAVE_INTERVAL_MS = 5 * 60_000L
     }
 }

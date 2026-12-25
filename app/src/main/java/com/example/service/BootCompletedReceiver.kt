@@ -23,6 +23,12 @@ class BootCompletedReceiver : BroadcastReceiver() {
             val appContext = context.applicationContext
             val app = appContext as? KidShieldApp
             val prefs = app?.preferences ?: GuardPreferences(appContext)
+            if (action == Intent.ACTION_LOCKED_BOOT_COMPLETED && !prefs.isUserUnlocked) {
+                return
+            }
+            if (!prefs.isUserUnlocked) {
+                return
+            }
             if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) {
                 KidShieldVpnService.stopBlock(appContext)
                 BreakUnlockAlarmScheduler.cancel(appContext)
@@ -37,7 +43,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
             CoroutineScope(Dispatchers.IO).launch {
                 try {
                     if (action == Intent.ACTION_TIME_CHANGED || action == Intent.ACTION_TIMEZONE_CHANGED) {
-                        app.repository.onTick()
+                        app.repository.onSystemTimeChanged()
                     } else {
                         app.repository.onBootCompleted()
                     }

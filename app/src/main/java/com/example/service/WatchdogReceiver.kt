@@ -36,7 +36,11 @@ class WatchdogReceiver : BroadcastReceiver() {
                     val state = app.repository.guardState.value
                     if (state.isNetworkBlocked && state.isVpnPermissionGranted && !KidShieldVpnService.isBlockingActive) {
                         KidShieldVpnService.startBlock(appContext)
-                    } else if (!state.isNetworkBlocked && KidShieldVpnService.isBlockingActive) {
+                    } else if (!state.isNetworkBlocked &&
+                        (KidShieldVpnService.isBlockingActive ||
+                            KidShieldVpnService.hasOpenTunnel() ||
+                            KidShieldVpnService.hasActiveSystemVpn(appContext))
+                    ) {
                         KidShieldVpnService.stopBlock(appContext)
                     }
                     if (state.isTvStandbyBlackout || (state.isNetworkBlocked && (state.isKidsLockedOut || state.isTimerPaused))) {

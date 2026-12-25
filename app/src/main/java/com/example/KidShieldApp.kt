@@ -22,7 +22,8 @@ class KidShieldApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        if (preferences.isTvDevice &&
+        if (preferences.isUserUnlocked &&
+            preferences.isTvDevice &&
             preferences.deviceRole == DeviceRole.TV_GUARD &&
             !preferences.isUninstallAuthorizedNow()
         ) {
