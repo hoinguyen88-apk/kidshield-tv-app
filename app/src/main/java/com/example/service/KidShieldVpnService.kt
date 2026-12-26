@@ -73,9 +73,15 @@ class KidShieldVpnService : VpnService() {
         val nowMillis = System.currentTimeMillis()
         val cal = java.util.Calendar.getInstance().apply { timeInMillis = nowMillis }
         val lastTrusted = prefs.lastTrustedClockMillis
+        val lastTrustedValid = lastTrusted <= 0L || run {
+            val lastTrustedYear = java.util.Calendar.getInstance()
+                .apply { timeInMillis = lastTrusted }
+                .get(java.util.Calendar.YEAR)
+            lastTrustedYear !in 2024..2035 || nowMillis + CLOCK_ROLLBACK_TOLERANCE_MS >= lastTrusted
+        }
         val clockTrusted = cal.get(java.util.Calendar.YEAR) >= 2024 &&
             (Build.TIME <= 0L || nowMillis >= Build.TIME) &&
-            (lastTrusted <= 0L || nowMillis + CLOCK_ROLLBACK_TOLERANCE_MS >= lastTrusted)
+            lastTrustedValid
         val app = application as? com.example.KidShieldApp
         if (app != null) {
             val state = app.repository.guardState.value

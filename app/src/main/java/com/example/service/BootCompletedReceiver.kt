@@ -45,7 +45,9 @@ class BootCompletedReceiver : BroadcastReceiver() {
                     if (action == Intent.ACTION_TIME_CHANGED || action == Intent.ACTION_TIMEZONE_CHANGED) {
                         app.repository.onSystemTimeChanged()
                     } else {
-                        app.repository.onBootCompleted()
+                        app.repository.onBootCompleted(
+                            applyCurfewGrace = action != Intent.ACTION_MY_PACKAGE_REPLACED
+                        )
                     }
                     GuardWatchdogScheduler.ensureAllArmed(appContext)
                     WatchGuardForegroundService.ensureRunning(appContext)

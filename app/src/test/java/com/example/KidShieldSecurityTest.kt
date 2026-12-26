@@ -6,10 +6,14 @@ import com.example.data.local.GuardPreferences
 import com.example.data.local.WatchDao
 import com.example.data.local.WatchSessionEntity
 import com.example.data.model.DeviceRole
+import com.example.data.model.GuardState
 import com.example.data.model.LockReason
 import com.example.data.model.WatchMode
 import com.example.data.repository.WatchGuardRepository
 import com.example.data.security.PinCryptoHelper
+import com.example.ui.PinAction
+import com.example.ui.PinModalState
+import com.example.ui.shouldAutoDismissPinModal
 import java.util.Calendar
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -565,5 +569,113 @@ class KidShieldSecurityTest {
             assertTrue(clampPrefs.breakUnlockAtMillis in 1..maxExpected)
         }
     }
+
+    @Test
+    fun `pin modal opened while unlocked never auto dismisses on tv ticks`() {
+        val unlockedTv = GuardState(
+            deviceRole = DeviceRole.TV_GUARD,
+            isTvDevice = true,
+            isKidsLockedOut = false,
+            isTvStandbyBlackout = false
+        )
+        val lockedTv = unlockedTv.copy(isKidsLockedOut = true)
+
+        val openedWhileUnlocked = PinModalState(
+            isVisible = true,
+            action = PinAction.VERIFY_TO_FAMILY,
+            openedWhileLockedOut = false
+        )
+        assertFalse(shouldAutoDismissPinModal(openedWhileUnlocked, unlockedTv))
+
+        val openedWhileLocked = PinModalState(
+            isVisible = true,
+            action = PinAction.VERIFY_TO_FAMILY,
+            openedWhileLockedOut = true
+        )
+        assertFalse(shouldAutoDismissPinModal(openedWhileLocked, lockedTv))
+        assertTrue(shouldAutoDismissPinModal(openedWhileLocked, unlockedTv))
+
+        val wakeModal = openedWhileLocked.copy(action = PinAction.VERIFY_WAKE_LOCAL_TV)
+        assertTrue(shouldAutoDismissPinModal(wakeModal, unlockedTv))
+
+        val remoteModal = openedWhileLocked.copy(isRemoteVerification = true)
+        assertFalse(shouldAutoDismissPinModal(remoteModal, unlockedTv))
+
+        val phoneState = unlockedTv.copy(isTvDevice = false)
+        assertFalse(shouldAutoDismissPinModal(openedWhileLocked, phoneState))
+    }
+
+    @Test
+    fun `corrupted far future trusted clock is ignored and repaired on tick`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val farFuture = Calendar.getInstance().apply { set(2099, Calendar.JANUARY, 1, 12, 0, 0) }.timeInMillis
+        val prefs = GuardPreferences(context, forceTvDeviceForTest = true).apply {
+            activeMode = WatchMode.KIDS
+            watchLimitMinutes = 60
+            kidsRemainingSeconds = 3600
+            isKidsLockedOut = false
+            lockReason = LockReason.NONE
+            isTimerPaused = false
+            isTvStandbyBlackout = false
+            lastTrustedClockMillis = farFuture
+        }
+        val repo = WatchGuardRepository(context, prefs, FakeWatchDao())
+        repo.onTick()
+
+        val savedYear = Calendar.getInstance().apply { timeInMillis = prefs.lastTrustedClockMillis }.get(Calendar.YEAR)
+        assertTrue(savedYear in 2024..2035)
+    }
+
+    @Test
+    fun `flushRemainingSecondsNow persists remaining and resets anchor safely`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = GuardPreferences(context, forceTvDeviceForTest = true).apply {
+            activeMode = WatchMode.KIDS
+            watchLimitMinutes = 60
+            kidsRemainingSeconds = 1200
+            isKidsLockedOut = false
+            lockReason = LockReason.NONE
+            isTimerPaused = false
+            isTvStandbyBlackout = false
+            lastTrustedClockMillis = 0L
+        }
+        val repo = WatchGuardRepository(context, prefs, FakeWatchDao())
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val isCurfew = hour >= GuardPreferences.CURFEW_START_HOUR || hour < GuardPreferences.CURFEW_END_HOUR
+        if (!isCurfew) {
+            repo.onTick()
+            repo.flushRemainingSecondsNow(resetElapsedAnchor = true)
+            assertEquals(1199, prefs.kidsRemainingSeconds)
+            repo.onTick()
+            repo.flushRemainingSecondsNow(resetElapsedAnchor = true)
+            assertEquals(1198, prefs.kidsRemainingSeconds)
+        } else {
+            repo.flushRemainingSecondsNow(resetElapsedAnchor = true)
+            assertEquals(1200, prefs.kidsRemainingSeconds)
+        }
+    }
+
+    @Test
+    fun `grantNewKidsOneHourSession resets parent unlocked flag so future lockout alerts fire`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = GuardPreferences(context, forceTvDeviceForTest = true).apply {
+            activeMode = WatchMode.KIDS
+            watchLimitMinutes = 60
+            kidsRemainingSeconds = 60
+            isKidsLockedOut = false
+            lockReason = LockReason.NONE
+            isTimerPaused = false
+            isTvStandbyBlackout = false
+            lastTrustedClockMillis = 0L
+        }
+        val repo = WatchGuardRepository(context, prefs, FakeWatchDao())
+        repo.setupPin("12345678", source = "test")
+        assertTrue(repo.guardState.value.isParentUnlockedInApp)
+
+        repo.grantNewKidsOneHourSession()
+        assertFalse(repo.guardState.value.isParentUnlockedInApp)
+    }
 }
+
+
 

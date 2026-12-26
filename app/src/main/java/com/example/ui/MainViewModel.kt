@@ -68,7 +68,8 @@ data class PinModalState(
     val sessionNonce: String = "",
     val isRemoteVerification: Boolean = false,
     val isSubmitting: Boolean = false,
-    val isKeypadShuffled: Boolean = true
+    val isKeypadShuffled: Boolean = true,
+    val openedWhileLockedOut: Boolean = false
 )
 
 data class PhoneRemoteUiState(
@@ -137,13 +138,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             guardState.collect { state ->
                 val modal = _pinModalState.value
-                if (state.isTvDevice &&
-                    modal.isVisible &&
-                    !modal.isRemoteVerification &&
-                    (modal.action == PinAction.VERIFY_TO_FAMILY || modal.action == PinAction.VERIFY_WAKE_LOCAL_TV) &&
-                    !state.isKidsLockedOut &&
-                    !state.isTvStandbyBlackout
-                ) {
+                if (shouldAutoDismissPinModal(modal, state)) {
                     _pinModalState.value = PinModalState(isVisible = false)
                 }
             }
@@ -666,7 +661,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             sessionNonce = nonce,
             isRemoteVerification = isRemoteAction,
             isSubmitting = false,
-            isKeypadShuffled = shouldShuffle
+            isKeypadShuffled = shouldShuffle,
+            openedWhileLockedOut = currentGuard.isKidsLockedOut || currentGuard.isTvStandbyBlackout
         )
     }
 
@@ -1172,3 +1168,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         const val TV_KEY_DEBOUNCE_MS = 90L
     }
 }
+
+internal fun shouldAutoDismissPinModal(modal: PinModalState, state: GuardState): Boolean {
+    return state.isTvDevice &&
+        modal.isVisible &&
+        !modal.isRemoteVerification &&
+        modal.openedWhileLockedOut &&
+        (modal.action == PinAction.VERIFY_TO_FAMILY || modal.action == PinAction.VERIFY_WAKE_LOCAL_TV) &&
+        !state.isKidsLockedOut &&
+        !state.isTvStandbyBlackout
+}
+

@@ -53,16 +53,21 @@ class WatchGuardForegroundService : Service() {
             when (action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     scope.launch {
-                        runCatching { app.repository.flushRemainingSecondsNow() }
+                        runCatching { app.repository.flushRemainingSecondsNow(resetElapsedAnchor = true) }
                     }
                 }
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
                     scope.launch {
-                        app.repository.onTvWakeFromStandby()
-                        val state = app.repository.guardState.value
-                        if (!state.isTvDevice || state.deviceRole != DeviceRole.TV_GUARD) return@launch
-                        syncVpnBlockState(state)
-                        syncOverlayOnMainThread(state, forceImmediateBringToFront = true)
+                        runCatching {
+                            app.repository.onTvWakeFromStandby()
+                            val state = app.repository.guardState.value
+                            if (!state.isTvDevice || state.deviceRole != DeviceRole.TV_GUARD) return@runCatching
+                            if (state.tvServerEnabled) {
+                                tvRemoteServer?.refreshNetworkState()
+                            }
+                            syncVpnBlockState(state)
+                            syncOverlayOnMainThread(state, forceImmediateBringToFront = true)
+                        }
                     }
                 }
             }
@@ -156,16 +161,18 @@ class WatchGuardForegroundService : Service() {
             tickerJob = scope.launch {
                 var tickCount = 0
                 while (isActive) {
-                    repo.onTick()
-                    val state = repo.guardState.value
-                    syncVpnBlockState(state)
-                    syncOverlayOnMainThread(state)
-                    syncRemoteServerState(state, repo)
-                    if (tickCount % 5 == 0 || lastBlockedState != state.isNetworkBlocked) {
-                        updateNotification(state)
-                    }
-                    if (tickCount % 20 == 0 && !prefs.isUninstallAuthorizedNow()) {
-                        GuardWatchdogScheduler.ensureAllArmed(this@WatchGuardForegroundService)
+                    runCatching {
+                        repo.onTick()
+                        val state = repo.guardState.value
+                        syncVpnBlockState(state)
+                        syncOverlayOnMainThread(state)
+                        syncRemoteServerState(state, repo, checkHealth = tickCount % 10 == 0)
+                        if (tickCount % 5 == 0 || lastBlockedState != state.isNetworkBlocked) {
+                            updateNotification(state)
+                        }
+                        if (tickCount % 20 == 0 && !prefs.isUninstallAuthorizedNow()) {
+                            GuardWatchdogScheduler.ensureAllArmed(this@WatchGuardForegroundService)
+                        }
                     }
                     tickCount += 1
                     delay(1000L)
@@ -175,11 +182,19 @@ class WatchGuardForegroundService : Service() {
         return START_STICKY
     }
 
-    private fun syncRemoteServerState(state: GuardState, repo: com.example.data.repository.WatchGuardRepository) {
+    private fun syncRemoteServerState(
+        state: GuardState,
+        repo: com.example.data.repository.WatchGuardRepository,
+        checkHealth: Boolean = false
+    ) {
         val server = tvRemoteServer ?: return
-        if (state.deviceRole == DeviceRole.TV_GUARD && state.tvServerEnabled && !server.isRunning) {
-            server.start()
-            repo.updateServerPort(server.listeningPort)
+        if (state.deviceRole == DeviceRole.TV_GUARD && state.tvServerEnabled) {
+            if (!server.isRunning) {
+                server.start()
+                repo.updateServerPort(server.listeningPort)
+            } else if (checkHealth) {
+                server.ensureHealthy()
+            }
         } else if ((state.deviceRole != DeviceRole.TV_GUARD || !state.tvServerEnabled) && server.isRunning) {
             server.stop()
         }
@@ -239,8 +254,10 @@ class WatchGuardForegroundService : Service() {
     }
 
     private fun updateNotification(state: GuardState) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIF_ID, buildNotification(state))
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.notify(NOTIF_ID, buildNotification(state))
+        }
     }
 
     private fun buildNotification(state: GuardState): Notification {

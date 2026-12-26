@@ -58,6 +58,7 @@ class WatchGuardRepository(
     private var isParentUnlockedInApp: Boolean = false
     private var cachedKidsRemainingSeconds: Int = prefs.kidsRemainingSeconds
     private var ticksSinceLastRemainingFlush: Int = 0
+    private var lastCountdownElapsedMs: Long = 0L
 
     @Volatile
     private var bootCurfewGraceUntilElapsedMs: Long = 0L
@@ -120,10 +121,13 @@ class WatchGuardRepository(
         }
     }
 
-    suspend fun flushRemainingSecondsNow() = mutex.withLock {
+    suspend fun flushRemainingSecondsNow(resetElapsedAnchor: Boolean = false) = mutex.withLock {
         if (prefs.deviceRole == DeviceRole.TV_GUARD) {
             prefs.kidsRemainingSeconds = cachedKidsRemainingSeconds
             ticksSinceLastRemainingFlush = 0
+            if (resetElapsedAnchor) {
+                lastCountdownElapsedMs = 0L
+            }
         }
     }
 
@@ -134,6 +138,7 @@ class WatchGuardRepository(
 
             // Phone / Parent Remote role NEVER runs the TV timer, NEVER locks out, NEVER cuts phone VPN
             if (prefs.deviceRole == DeviceRole.PARENT_REMOTE) {
+                lastCountdownElapsedMs = 0L
                 if (activeSessionId > 0L) {
                     closeActiveSessionLocked("PHONE_REMOTE", nowMillis)
                 }
@@ -190,6 +195,7 @@ class WatchGuardRepository(
                     onExitedLockoutEffectsLocked()
                 }
                 if (isCurfew) {
+                    lastCountdownElapsedMs = 0L
                     if (!lockedOut || reason != LockReason.BEDTIME_CURFEW) {
                         lockedOut = true
                         reason = LockReason.BEDTIME_CURFEW
@@ -258,6 +264,7 @@ class WatchGuardRepository(
 
                     if (!lockedOut) {
                         if (remaining <= 0) {
+                            lastCountdownElapsedMs = 0L
                             lockedOut = true
                             reason = LockReason.ONE_HOUR_LIMIT
                             paused = false
@@ -269,15 +276,27 @@ class WatchGuardRepository(
                             closeActiveSessionLocked("LIMIT_1H", nowMillis)
                             onEnteredLockoutEffectsLocked(alarmUnlockAtMillis = breakUnlockAt)
                         } else if (!paused && isDisplayInteractive()) {
-                            remaining -= 1
+                            val nowElapsed = android.os.SystemClock.elapsedRealtime()
+                            val deltaSeconds = if (lastCountdownElapsedMs <= 0L) {
+                                1
+                            } else {
+                                ((nowElapsed - lastCountdownElapsedMs) / 1000L).toInt().coerceIn(1, 300)
+                            }
+                            lastCountdownElapsedMs = if (lastCountdownElapsedMs <= 0L || deltaSeconds >= 300) {
+                                nowElapsed
+                            } else {
+                                lastCountdownElapsedMs + deltaSeconds * 1000L
+                            }
+                            remaining = (remaining - deltaSeconds).coerceAtLeast(0)
                             cachedKidsRemainingSeconds = remaining
-                            ticksSinceLastRemainingFlush += 1
+                            ticksSinceLastRemainingFlush += deltaSeconds
                             if (ticksSinceLastRemainingFlush >= 5 || remaining <= 0) {
                                 prefs.kidsRemainingSeconds = remaining
                                 ticksSinceLastRemainingFlush = 0
                             }
-                            ensureAndIncrementSessionLocked(WatchMode.KIDS, nowMillis)
+                            ensureAndIncrementSessionLocked(WatchMode.KIDS, nowMillis, deltaSeconds)
                             if (remaining <= 0) {
+                                lastCountdownElapsedMs = 0L
                                 lockedOut = true
                                 reason = LockReason.ONE_HOUR_LIMIT
                                 breakUnlockAt = nowMillis + prefs.breakDurationSeconds * 1000L
@@ -289,16 +308,22 @@ class WatchGuardRepository(
                                 onEnteredLockoutEffectsLocked(alarmUnlockAtMillis = breakUnlockAt)
                             }
                         } else if (paused) {
+                            lastCountdownElapsedMs = 0L
                             if (ticksSinceLastRemainingFlush > 0) {
                                 prefs.kidsRemainingSeconds = remaining
                                 ticksSinceLastRemainingFlush = 0
                             }
                             closeActiveSessionLocked("PAUSED", nowMillis)
+                        } else {
+                            lastCountdownElapsedMs = 0L
                         }
+                    } else {
+                        lastCountdownElapsedMs = 0L
                     }
                 }
             } else {
                 // FAMILY MODE: unlimited viewing, track Family watch session
+                lastCountdownElapsedMs = 0L
                 ensureAndIncrementSessionLocked(WatchMode.FAMILY, nowMillis)
             }
 
@@ -320,9 +345,13 @@ class WatchGuardRepository(
         }
     }
 
-    suspend fun onBootCompleted() {
+    suspend fun onBootCompleted(applyCurfewGrace: Boolean = true) {
         mutex.withLock {
-            bootCurfewGraceUntilElapsedMs = android.os.SystemClock.elapsedRealtime() + BOOT_CURFEW_GRACE_MS
+            bootCurfewGraceUntilElapsedMs = if (applyCurfewGrace) {
+                android.os.SystemClock.elapsedRealtime() + BOOT_CURFEW_GRACE_MS
+            } else {
+                0L
+            }
             restoreOrEvaluateStateLocked(isBoot = true)
             if (!_guardState.value.isNetworkBlocked) {
                 KidShieldVpnService.stopBlock(context)
@@ -336,7 +365,8 @@ class WatchGuardRepository(
             bootCurfewGraceUntilElapsedMs = 0L
             val nowMillis = System.currentTimeMillis()
             val cal = Calendar.getInstance().apply { timeInMillis = nowMillis }
-            if (cal.get(Calendar.YEAR) >= MIN_TRUSTED_YEAR &&
+            val year = cal.get(Calendar.YEAR)
+            if (year in MIN_TRUSTED_YEAR..MAX_TRUSTED_YEAR &&
                 (android.os.Build.TIME <= 0L || nowMillis >= android.os.Build.TIME)
             ) {
                 prefs.lastTrustedClockMillis = nowMillis
@@ -365,6 +395,7 @@ class WatchGuardRepository(
         syncSecurityVaultLocked()
         cachedKidsRemainingSeconds = prefs.kidsRemainingSeconds
         ticksSinceLastRemainingFlush = 0
+        lastCountdownElapsedMs = 0L
 
         if (prefs.isUserUnlocked) {
             runCatching {
@@ -533,6 +564,7 @@ class WatchGuardRepository(
 
     private fun onEnteredLockoutEffectsLocked(alarmUnlockAtMillis: Long = 0L) {
         if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) return
+        isParentUnlockedInApp = false
         TvPowerController.muteForLockout(context, prefs)
         if (alarmUnlockAtMillis > System.currentTimeMillis()) {
             BreakUnlockAlarmScheduler.scheduleBreakEnd(context, alarmUnlockAtMillis)
@@ -634,6 +666,7 @@ class WatchGuardRepository(
         if (prefs.deviceRole != DeviceRole.TV_GUARD) return@withLock
         val now = System.currentTimeMillis()
         closeActiveSessionLocked("SWITCHED_MODE", now)
+        lastCountdownElapsedMs = 0L
         prefs.activeMode = WatchMode.FAMILY
         prefs.isTimerPaused = false
         prefs.isKidsLockedOut = false
@@ -649,6 +682,7 @@ class WatchGuardRepository(
         if (prefs.deviceRole != DeviceRole.TV_GUARD) return@withLock
         val now = System.currentTimeMillis()
         closeActiveSessionLocked("SWITCHED_MODE", now)
+        lastCountdownElapsedMs = 0L
         prefs.activeMode = WatchMode.KIDS
         prefs.isTimerPaused = false
         prefs.isTvStandbyBlackout = false
@@ -670,6 +704,8 @@ class WatchGuardRepository(
         if (prefs.deviceRole != DeviceRole.TV_GUARD) return@withLock
         val now = System.currentTimeMillis()
         closeActiveSessionLocked("GRANTED_NEW_SESSION", now)
+        lastCountdownElapsedMs = 0L
+        isParentUnlockedInApp = false
         prefs.activeMode = WatchMode.KIDS
         prefs.kidsRemainingSeconds = prefs.watchLimitSeconds
         cachedKidsRemainingSeconds = prefs.watchLimitSeconds
@@ -688,6 +724,7 @@ class WatchGuardRepository(
         if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) return@withLock false
         val now = System.currentTimeMillis()
         closeActiveSessionLocked("REMOTE_POWER_OFF", now)
+        lastCountdownElapsedMs = 0L
         prefs.activeMode = WatchMode.KIDS
         prefs.isTimerPaused = true
         prefs.isTvStandbyBlackout = true
@@ -702,6 +739,7 @@ class WatchGuardRepository(
 
     suspend fun wakeTvFromStandby() = mutex.withLock {
         if (prefs.deviceRole != DeviceRole.TV_GUARD) return@withLock
+        lastCountdownElapsedMs = 0L
         prefs.isTvStandbyBlackout = false
         prefs.isTimerPaused = false
         if (prefs.isKidsLockedOut || prefs.kidsRemainingSeconds <= 0) {
@@ -722,6 +760,7 @@ class WatchGuardRepository(
             prefs.activeMode != WatchMode.KIDS ||
             prefs.isKidsLockedOut
         ) return@withLock
+        lastCountdownElapsedMs = 0L
         val newPaused = !prefs.isTimerPaused
         prefs.isTimerPaused = newPaused
         if (newPaused) {
@@ -922,8 +961,13 @@ class WatchGuardRepository(
         refreshSnapshotLocked()
     }
 
-    private suspend fun ensureAndIncrementSessionLocked(mode: WatchMode, nowMillis: Long) {
+    private suspend fun ensureAndIncrementSessionLocked(
+        mode: WatchMode,
+        nowMillis: Long,
+        deltaSeconds: Int = 1
+    ) {
         if (!prefs.isUserUnlocked) return
+        val safeDelta = deltaSeconds.coerceAtLeast(1)
         if (activeSessionId <= 0L || activeSessionMode != mode) {
             if (activeSessionId > 0L) {
                 closeActiveSessionLocked("SWITCHED_MODE", nowMillis)
@@ -933,17 +977,18 @@ class WatchGuardRepository(
                 dateKey = formatDateKey(nowMillis),
                 startedAtMillis = nowMillis,
                 endedAtMillis = nowMillis,
-                durationSeconds = 1,
+                durationSeconds = safeDelta,
                 endReason = "ACTIVE"
             )
             val id = runCatching { watchDao.insertSession(newSession) }.getOrNull() ?: return
             activeSessionId = id
             prefs.activeSessionId = id
             activeSessionMode = mode
-            activeSessionDurationSeconds = 1
+            activeSessionDurationSeconds = safeDelta
         } else {
-            activeSessionDurationSeconds += 1
-            if (activeSessionDurationSeconds % 10 == 0) {
+            val prevDuration = activeSessionDurationSeconds
+            activeSessionDurationSeconds += safeDelta
+            if ((activeSessionDurationSeconds / 10) > (prevDuration / 10)) {
                 runCatching {
                     watchDao.getSessionById(activeSessionId)?.let { existing ->
                         watchDao.updateSession(
@@ -1196,8 +1241,13 @@ class WatchGuardRepository(
     }
 
     private fun recordTrustedClockIfNeeded(nowMillis: Long) {
+        val cal = Calendar.getInstance().apply { timeInMillis = nowMillis }
+        val year = cal.get(Calendar.YEAR)
+        if (year !in MIN_TRUSTED_YEAR..MAX_TRUSTED_YEAR) return
         val prev = prefs.lastTrustedClockMillis
-        if (prev <= 0L || nowMillis - prev >= TRUSTED_CLOCK_SAVE_INTERVAL_MS) {
+        val prevCorruptedFuture = prev > 0L &&
+            Calendar.getInstance().apply { timeInMillis = prev }.get(Calendar.YEAR) > MAX_TRUSTED_YEAR
+        if (prev <= 0L || prevCorruptedFuture || nowMillis - prev >= TRUSTED_CLOCK_SAVE_INTERVAL_MS) {
             prefs.lastTrustedClockMillis = nowMillis
         }
     }
@@ -1207,7 +1257,14 @@ class WatchGuardRepository(
         if (cal.get(Calendar.YEAR) < MIN_TRUSTED_YEAR) return false
         if (android.os.Build.TIME > 0L && nowMillis < android.os.Build.TIME) return false
         val lastTrusted = prefs.lastTrustedClockMillis
-        if (lastTrusted > 0L && nowMillis + CLOCK_ROLLBACK_TOLERANCE_MS < lastTrusted) return false
+        if (lastTrusted > 0L) {
+            val lastTrustedYear = Calendar.getInstance().apply { timeInMillis = lastTrusted }.get(Calendar.YEAR)
+            if (lastTrustedYear in MIN_TRUSTED_YEAR..MAX_TRUSTED_YEAR &&
+                nowMillis + CLOCK_ROLLBACK_TOLERANCE_MS < lastTrusted
+            ) {
+                return false
+            }
+        }
         return true
     }
 
@@ -1273,6 +1330,7 @@ class WatchGuardRepository(
         private const val COOLDOWN_MILLIS = 30_000L
         private const val UNINSTALL_AUTH_WINDOW_MS = 120_000L
         private const val MIN_TRUSTED_YEAR = 2024
+        private const val MAX_TRUSTED_YEAR = 2035
         private const val BOOT_CURFEW_GRACE_MS = 60_000L
         private const val CLOCK_ROLLBACK_TOLERANCE_MS = 10 * 60_000L
         private const val TRUSTED_CLOCK_SAVE_INTERVAL_MS = 5 * 60_000L
