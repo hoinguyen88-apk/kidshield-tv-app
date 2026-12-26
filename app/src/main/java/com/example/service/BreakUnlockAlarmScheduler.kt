@@ -5,16 +5,17 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import com.example.KidShieldApp
 import com.example.data.local.GuardPreferences
 import com.example.data.model.DeviceRole
-import java.util.Calendar
+import com.example.domain.LockPolicyEngine
 
 object BreakUnlockAlarmScheduler {
 
     private const val REQUEST_CODE_BREAK_UNLOCK = 7701
 
     fun scheduleBreakEnd(context: Context, triggerAtMillis: Long) {
-        val prefs = GuardPreferences(context)
+        val prefs = (context.applicationContext as? KidShieldApp)?.preferences ?: GuardPreferences(context)
         if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) {
             cancel(context)
             return
@@ -39,25 +40,11 @@ object BreakUnlockAlarmScheduler {
         }
     }
 
-    fun computeNextCurfewEndMillis(nowMillis: Long): Long {
-        val cal = Calendar.getInstance().apply {
-            timeInMillis = nowMillis
-            val hour = get(Calendar.HOUR_OF_DAY)
-            if (hour >= GuardPreferences.CURFEW_START_HOUR) {
-                add(Calendar.DAY_OF_YEAR, 1)
-            }
-            set(Calendar.HOUR_OF_DAY, GuardPreferences.CURFEW_END_HOUR)
-            set(Calendar.MINUTE, 0)
-            set(Calendar.SECOND, 1)
-            set(Calendar.MILLISECOND, 0)
-        }
-        return cal.timeInMillis
-    }
+    fun computeNextCurfewEndMillis(nowMillis: Long): Long = LockPolicyEngine.computeNextCurfewEndMillis(nowMillis)
 
     fun cancel(context: Context) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        val pendingIntent = buildPendingIntent(context)
-        runCatching { alarmManager.cancel(pendingIntent) }
+        runCatching { alarmManager.cancel(buildPendingIntent(context)) }
     }
 
     private fun buildPendingIntent(context: Context): PendingIntent {

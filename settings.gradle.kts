@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "KidShield TV"
+rootProject.name = "KidShield TV 2.0"
 
 include(":app")
