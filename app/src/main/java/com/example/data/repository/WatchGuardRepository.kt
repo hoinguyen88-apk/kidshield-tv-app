@@ -71,6 +71,12 @@ class WatchGuardRepository(
     private var countdownRemainderMs: Long = 0L
 
     @Volatile
+    private var activeParentMessage: String = ""
+
+    @Volatile
+    private var parentMessageExpiresAtElapsedMs: Long = 0L
+
+    @Volatile
     private var hasInitialized: Boolean = false
 
     private val _guardState = MutableStateFlow(evaluateAndBuildState(consumeCountdown = false).first)
@@ -151,6 +157,8 @@ class WatchGuardRepository(
 
             if (decision.effectiveRole == DeviceRole.PARENT_REMOTE) {
                 resetCountdownAnchor()
+                activeParentMessage = ""
+                parentMessageExpiresAtElapsedMs = 0L
                 if (sessionTracker.activeSessionId > 0L) {
                     sessionTracker.closeActive("PHONE_REMOTE", nowMillis)
                 }
@@ -697,11 +705,42 @@ class WatchGuardRepository(
         )
     }
 
+    fun showParentMessage(
+        rawMessage: String,
+        durationMs: Long = DEFAULT_PARENT_MESSAGE_DURATION_MS
+    ): Boolean {
+        if (!prefs.isTvDevice || prefs.deviceRole != DeviceRole.TV_GUARD) return false
+        val cleaned = sanitizeParentMessage(rawMessage)
+        if (cleaned.isEmpty()) return false
+        val expiresAt = elapsedRealtimeProvider() + durationMs.coerceAtLeast(1_000L)
+        activeParentMessage = cleaned
+        parentMessageExpiresAtElapsedMs = expiresAt
+        _guardState.value = _guardState.value.copy(
+            parentBannerMessage = cleaned,
+            parentBannerExpiresAtElapsedMs = expiresAt
+        )
+        syncTvEnforcementImmediatelyLocked()
+        return true
+    }
+
     private fun evaluateAndBuildState(consumeCountdown: Boolean): Pair<GuardState, LockPolicyDecision> {
         val nowMillis = wallClockProvider()
+        val nowElapsed = elapsedRealtimeProvider()
         val decision = evaluateDecisionOnly(consumeCountdown)
         val isTvGuard = decision.effectiveRole == DeviceRole.TV_GUARD
         val cooldownLeft = ((prefs.pinCooldownUntilMillis - nowMillis) / 1000L).toInt().coerceAtLeast(0)
+        val currentMsg = activeParentMessage
+        val currentExpires = parentMessageExpiresAtElapsedMs
+        val liveParentMessage = if (isTvGuard && currentMsg.isNotEmpty() && nowElapsed < currentExpires) {
+            currentMsg
+        } else {
+            if (currentMsg.isNotEmpty()) {
+                activeParentMessage = ""
+                parentMessageExpiresAtElapsedMs = 0L
+            }
+            ""
+        }
+        val liveParentExpires = if (liveParentMessage.isNotEmpty()) currentExpires else 0L
         val state = GuardState(
             deviceRole = decision.effectiveRole,
             activeMode = decision.effectiveMode,
@@ -746,7 +785,10 @@ class WatchGuardRepository(
             parentOwnerName = prefs.parentOwnerName,
             uninstallProtectionEnabled = isTvGuard && prefs.uninstallProtectionEnabled,
             lastUnauthorizedDisableAttemptMillis = if (isTvGuard) prefs.lastUnauthorizedDisableAttemptMillis else 0L,
-            isIgnoringBatteryOptimizations = checkIgnoringBatteryOptimizations()
+            isIgnoringBatteryOptimizations = checkIgnoringBatteryOptimizations(),
+            showOneMinuteWarning = decision.shouldShowOneMinuteWarning,
+            parentBannerMessage = liveParentMessage,
+            parentBannerExpiresAtElapsedMs = liveParentExpires
         )
         return state to decision
     }
@@ -860,5 +902,14 @@ class WatchGuardRepository(
         private const val MAX_FAILED_ATTEMPTS = 5
         private const val COOLDOWN_MILLIS = 30_000L
         private const val UNINSTALL_AUTH_WINDOW_MS = 120_000L
+        const val MAX_PARENT_MESSAGE_LENGTH = 140
+        const val DEFAULT_PARENT_MESSAGE_DURATION_MS = 20_000L
+
+        fun sanitizeParentMessage(raw: String): String {
+            return raw.replace(Regex("[\\r\\n\\t]+"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .take(MAX_PARENT_MESSAGE_LENGTH)
+        }
     }
 }

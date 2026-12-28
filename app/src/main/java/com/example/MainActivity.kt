@@ -67,6 +67,7 @@ import com.example.service.WatchGuardForegroundService
 import com.example.ui.MainViewModel
 import com.example.ui.PinAction
 import com.example.ui.components.EncryptedPinDialog
+import com.example.ui.components.TvFloatingWarningBanner
 import com.example.ui.components.TvKidsLockoutOverlay
 import com.example.ui.components.TvStandbyBlackoutOverlay
 import com.example.ui.components.tvFocusHighlight
@@ -464,7 +465,9 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
                                 onOpenAppBatterySettings = openAppBatterySettings,
                                 onUpdateParentOwnerName = viewModel::setParentOwnerName,
                                 onToggleUninstallProtection = viewModel::requestToggleUninstallProtection,
-                                onRequestPinUninstall = viewModel::requestPinVerifiedUninstall
+                                onRequestPinUninstall = viewModel::requestPinVerifiedUninstall,
+                                remoteState = phoneRemoteState,
+                                onRemoteSendMessage = viewModel::sendParentMessageToTv
                             )
                         }
                     }
@@ -490,6 +493,15 @@ private fun KidShieldRootApp(viewModel: MainViewModel) {
                 guardState = guardState,
                 onUnlockToFamily = { viewModel.requestPinAction(PinAction.VERIFY_TO_FAMILY) },
                 onOpenParentSettings = { viewModel.requestPinAction(PinAction.VERIFY_OPEN_SETTINGS) }
+            )
+        } else if (
+            guardState.isTvDevice &&
+            guardState.deviceRole == DeviceRole.TV_GUARD &&
+            (guardState.showOneMinuteWarning || guardState.parentBannerMessage.isNotBlank())
+        ) {
+            TvFloatingWarningBanner(
+                guardState = guardState,
+                modifier = Modifier.align(Alignment.TopCenter)
             )
         }
 

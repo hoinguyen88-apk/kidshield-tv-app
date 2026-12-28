@@ -13,19 +13,24 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -50,6 +55,7 @@ import com.example.data.model.GuardState
 import com.example.data.model.WatchMode
 import com.example.ui.PhoneRemoteUiState
 import com.example.ui.components.QrScannerDialog
+import com.example.ui.components.tvFocusHighlight
 import com.example.ui.theme.LocalKidShieldColors
 
 @Composable
@@ -88,6 +94,7 @@ fun PhoneRemoteScreen(
     val semantic = LocalKidShieldColors.current
     var remoteDayIndex by remember { mutableIntStateOf(6) }
     var showManualIp by remember { mutableStateOf(false) }
+    var showPairingWhenConnected by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
     var showConfirmResetPinNoLock by remember { mutableStateOf(false) }
     var showQuickPairForPinDialog by remember { mutableStateOf(false) }
@@ -161,6 +168,12 @@ fun PhoneRemoteScreen(
     val isConnected = liveStatus != null && remoteState.connectedHost != null
     val isFamily = if (isConnected) liveStatus!!.activeMode == WatchMode.FAMILY else false
 
+    LaunchedEffect(remoteState.connectedHost) {
+        if (remoteState.connectedHost != null) {
+            showPairingWhenConnected = false
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -193,15 +206,28 @@ fun PhoneRemoteScreen(
             }
         }
 
-        Surface(
-            modifier = Modifier.fillMaxWidth().testTag("remote_tv_mode_card"),
-            shape = MaterialTheme.shapes.large,
-            color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 4.dp
-        ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                PhoneRemoteModeStatusHeader(isConnected = isConnected, liveStatus = liveStatus)
-                if (isConnected) {
+        if (!isConnected) {
+            CompactTvPairingCard(
+                remoteState = remoteState,
+                manualIpExpanded = showManualIp,
+                onToggleManualIp = { showManualIp = !showManualIp },
+                onOpenQrScanner = openQrScanner,
+                onPairingCodeChange = onPairingCodeChange,
+                onConnectByPairingCode = onConnectByPairingCode,
+                onRescan = { onStartDiscovery(true) },
+                onHostChange = onHostChange,
+                onPortChange = onPortChange,
+                onConnect = onConnect
+            )
+        } else {
+            Surface(
+                modifier = Modifier.fillMaxWidth().testTag("remote_tv_mode_card"),
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 4.dp
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    PhoneRemoteModeStatusHeader(isConnected = true, liveStatus = liveStatus)
                     ConnectedTvStatusBanner(
                         connectedStatus = liveStatus!!,
                         connectedPairToken = remoteState.connectedPairToken,
@@ -211,40 +237,36 @@ fun PhoneRemoteScreen(
                         onRemoteUnlockFamilyWithPin = onRemoteUnlockFamilyWithPin,
                         onRemoteGrantHourWithPin = onRemoteGrantHourWithPin
                     )
-                } else {
-                    UnpairedPreviewBanner(guardState = guardState, isConnecting = remoteState.isConnecting)
+                    RemoteModeSwitchButtonsRow(
+                        isConnected = true,
+                        isFamily = isFamily,
+                        liveStatus = liveStatus,
+                        guardState = guardState,
+                        onRemoteSwitchKids = onRemoteSwitchKids,
+                        onRemoteSwitchFamily = onRemoteSwitchFamily
+                    )
+                    RemoteQuickActionsRow(
+                        isConnected = true,
+                        isStandbyBlackout = liveStatus.isTvStandbyBlackout,
+                        remoteState = remoteState,
+                        onRemoteGrantHour = onRemoteGrantHour,
+                        onRemoteFetchReport = onRemoteFetchReport,
+                        onRemotePowerOffTv = onRemotePowerOffTv,
+                        onRemoteWakeTv = onRemoteWakeTv
+                    )
+                    RemotePinAndConnectionSection(
+                        isConnected = true,
+                        liveStatus = liveStatus,
+                        remoteState = remoteState,
+                        onStartResetPin = startResetPinWithPhoneAuth,
+                        onOpenQuickPairForPin = { showQuickPairForPinDialog = true },
+                        onRemoteVerifyPin = onRemoteVerifyPin,
+                        onToggleRemoteRequirePin = onToggleRemoteRequirePin,
+                        onDisconnect = onDisconnect
+                    )
                 }
-                RemoteModeSwitchButtonsRow(
-                    isConnected = isConnected,
-                    isFamily = isFamily,
-                    liveStatus = liveStatus,
-                    guardState = guardState,
-                    onRemoteSwitchKids = onRemoteSwitchKids,
-                    onRemoteSwitchFamily = onRemoteSwitchFamily
-                )
-                RemoteQuickActionsRow(
-                    isConnected = isConnected,
-                    isStandbyBlackout = liveStatus?.isTvStandbyBlackout == true,
-                    remoteState = remoteState,
-                    onRemoteGrantHour = onRemoteGrantHour,
-                    onRemoteFetchReport = onRemoteFetchReport,
-                    onRemotePowerOffTv = onRemotePowerOffTv,
-                    onRemoteWakeTv = onRemoteWakeTv
-                )
-                RemotePinAndConnectionSection(
-                    isConnected = isConnected,
-                    liveStatus = liveStatus,
-                    remoteState = remoteState,
-                    onStartResetPin = startResetPinWithPhoneAuth,
-                    onOpenQuickPairForPin = { showQuickPairForPinDialog = true },
-                    onRemoteVerifyPin = onRemoteVerifyPin,
-                    onToggleRemoteRequirePin = onToggleRemoteRequirePin,
-                    onDisconnect = onDisconnect
-                )
             }
-        }
 
-        if (isConnected) {
             val remoteReport = remoteState.remoteWeeklyReport
             AnimatedVisibility(visible = remoteReport != null) {
                 if (remoteReport != null) {
@@ -256,27 +278,38 @@ fun PhoneRemoteScreen(
                     )
                 }
             }
-        }
 
-        QuickPairQrCodeCard(
-            remoteState = remoteState,
-            onOpenQrScanner = openQrScanner,
-            onPairingCodeChange = onPairingCodeChange,
-            onConnectByPairingCode = onConnectByPairingCode
-        )
-        LanDiscoveryCard(
-            remoteState = remoteState,
-            onRescan = { onStartDiscovery(true) },
-            onConnect = onConnect
-        )
-        ManualIpFallbackCard(
-            remoteState = remoteState,
-            expanded = showManualIp,
-            onToggleExpanded = { showManualIp = !showManualIp },
-            onHostChange = onHostChange,
-            onPortChange = onPortChange,
-            onConnect = onConnect
-        )
+            OutlinedButton(
+                onClick = { showPairingWhenConnected = !showPairingWhenConnected },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .tvFocusHighlight(shape = RoundedCornerShape(24.dp))
+                    .testTag("toggle_change_tv_pairing_button")
+            ) {
+                Icon(Icons.Default.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    if (showPairingWhenConnected) "Ẩn phần ghép nối TV"
+                    else "Đổi TV / Ghép nối TV khác"
+                )
+            }
+
+            AnimatedVisibility(visible = showPairingWhenConnected) {
+                CompactTvPairingCard(
+                    remoteState = remoteState,
+                    manualIpExpanded = showManualIp,
+                    onToggleManualIp = { showManualIp = !showManualIp },
+                    onOpenQrScanner = openQrScanner,
+                    onPairingCodeChange = onPairingCodeChange,
+                    onConnectByPairingCode = onConnectByPairingCode,
+                    onRescan = { onStartDiscovery(true) },
+                    onHostChange = onHostChange,
+                    onPortChange = onPortChange,
+                    onConnect = onConnect
+                )
+            }
+        }
 
         Text(
             text = "KidShield TV 2.0 • Phiên bản v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",

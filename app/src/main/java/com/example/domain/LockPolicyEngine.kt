@@ -65,6 +65,7 @@ data class LockPolicyDecision(
     val shouldBlockNetwork: Boolean,
     val shouldShowLockOverlay: Boolean,
     val shouldMuteAudio: Boolean,
+    val shouldShowOneMinuteWarning: Boolean = false,
     val shouldResetParentUnlocked: Boolean,
     val transitionEffect: PolicyTransitionEffect,
     val consumedDeltaSeconds: Int = 0,
@@ -88,6 +89,7 @@ object LockPolicyEngine {
     const val TRUSTED_CLOCK_SAVE_INTERVAL_MS = 5 * 60_000L
     const val MAX_SINGLE_TICK_SECONDS = 300
     const val BREAK_TIMESTAMP_DRIFT_BUFFER_SECONDS = 60
+    const val WARNING_THRESHOLD_SECONDS = 60
 
     fun yearOf(millis: Long): Int {
         return Calendar.getInstance().apply { timeInMillis = millis }.get(Calendar.YEAR)
@@ -361,6 +363,13 @@ object LockPolicyEngine {
         val shouldShowOverlay = !allowForUninstall &&
             (standby || (mode == WatchMode.KIDS && (lockedOut || paused)))
         val shouldMute = shouldShowOverlay
+        val shouldShowWarning = !allowForUninstall &&
+            mode == WatchMode.KIDS &&
+            !lockedOut &&
+            !paused &&
+            !standby &&
+            !curfewActive &&
+            effectiveRemaining in 1..WARNING_THRESHOLD_SECONDS
 
         return LockPolicyDecision(
             effectiveRole = DeviceRole.TV_GUARD,
@@ -382,6 +391,7 @@ object LockPolicyEngine {
             shouldBlockNetwork = shouldBlockNetwork,
             shouldShowLockOverlay = shouldShowOverlay,
             shouldMuteAudio = shouldMute,
+            shouldShowOneMinuteWarning = shouldShowWarning,
             shouldResetParentUnlocked = shouldResetParentUnlocked,
             transitionEffect = effect,
             consumedDeltaSeconds = consumedDelta,

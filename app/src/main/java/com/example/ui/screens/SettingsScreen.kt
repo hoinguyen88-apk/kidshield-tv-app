@@ -30,6 +30,7 @@ import com.example.R
 import com.example.data.model.DeviceRole
 import com.example.data.model.GuardState
 import com.example.data.model.WatchMode
+import com.example.ui.PhoneRemoteUiState
 import com.example.ui.components.tvFocusHighlight
 import com.example.ui.theme.LocalKidShieldColors
 
@@ -54,6 +55,8 @@ fun SettingsScreen(
     onUpdateParentOwnerName: (String) -> Unit = {},
     onToggleUninstallProtection: (Boolean) -> Unit = {},
     onRequestPinUninstall: () -> Unit = {},
+    remoteState: PhoneRemoteUiState = PhoneRemoteUiState(),
+    onRemoteSendMessage: (String, () -> Unit) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val isParentRemote = guardState.deviceRole == DeviceRole.PARENT_REMOTE
@@ -89,6 +92,16 @@ fun SettingsScreen(
         DeviceRoleCard(currentRole = guardState.deviceRole, isTvHardware = guardState.isTvDevice)
 
         if (isParentRemote) {
+            val liveStatus = remoteState.remoteStatus
+            val isRemoteConnected = liveStatus != null && remoteState.connectedHost != null
+            if (isRemoteConnected) {
+                RemoteSendMessageCard(
+                    isConnected = true,
+                    liveStatus = liveStatus,
+                    remoteState = remoteState,
+                    onSendMessage = onRemoteSendMessage
+                )
+            }
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.large,
@@ -107,6 +120,9 @@ fun SettingsScreen(
                     Text(
                         text = "• Máy này không bao giờ bật VPN, không đếm giờ và không tự khóa khi TV hết giờ xem.\n" +
                             "• Toàn bộ lệnh Bật Trẻ em, Gia đình, Cấp thêm giờ, Tắt TV được thực hiện ở tab Điều khiển TV.\n" +
+                            (if (!isRemoteConnected) {
+                                "• Sau khi kết nối TV ở tab Điều khiển TV, khung Gửi lời nhắn lên TV sẽ tự hiện ở trên cùng mục này.\n"
+                            } else "") +
                             "• Khóa mật khẩu chống gỡ chỉ áp dụng trên TV (cài đặt trong Cài đặt trên TV); bạn có thể gỡ ứng dụng trên điện thoại bình thường bất cứ lúc nào.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface

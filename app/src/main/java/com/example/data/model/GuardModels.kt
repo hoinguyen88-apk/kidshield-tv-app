@@ -62,7 +62,10 @@ data class GuardState(
     val parentOwnerName: String = "Hội Nguyễn",
     val uninstallProtectionEnabled: Boolean = false,
     val lastUnauthorizedDisableAttemptMillis: Long = 0L,
-    val isIgnoringBatteryOptimizations: Boolean = false
+    val isIgnoringBatteryOptimizations: Boolean = false,
+    val showOneMinuteWarning: Boolean = false,
+    val parentBannerMessage: String = "",
+    val parentBannerExpiresAtElapsedMs: Long = 0L
 )
 
 data class DailyUsagePoint(

@@ -45,6 +45,7 @@ class WatchGuardForegroundService : Service() {
     private var lastLockoutForegroundPushMs: Long = 0L
     private var tvRemoteServer: TvRemoteServer? = null
     private var lockOverlayController: TvLockOverlayController? = null
+    private var warningBannerController: TvWarningBannerController? = null
     private var screenStateReceiverRegistered = false
 
     private val screenStateReceiver = object : BroadcastReceiver() {
@@ -79,6 +80,7 @@ class WatchGuardForegroundService : Service() {
         super.onCreate()
         ensureChannel()
         lockOverlayController = TvLockOverlayController(this)
+        warningBannerController = TvWarningBannerController(this)
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
@@ -169,7 +171,10 @@ class WatchGuardForegroundService : Service() {
         stopRequested = true
         isServiceRunning = false
         GuardWatchdogScheduler.cancelAll(this)
-        mainHandler.post { lockOverlayController?.hide() }
+        mainHandler.post {
+            lockOverlayController?.hide()
+            warningBannerController?.hide()
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -224,11 +229,18 @@ class WatchGuardForegroundService : Service() {
     }
 
     private fun syncOverlayOnMainThread(state: GuardState, forceImmediateBringToFront: Boolean = false) {
-        val lockoutActive = state.isTvDevice &&
-            state.deviceRole == DeviceRole.TV_GUARD &&
+        val isTvGuard = state.isTvDevice && state.deviceRole == DeviceRole.TV_GUARD
+        val lockoutActive = isTvGuard &&
             (state.isTvStandbyBlackout || (state.isNetworkBlocked && (state.isKidsLockedOut || state.isTimerPaused)))
-        val shouldShow = lockoutActive && !MainActivity.isForeground
-        mainHandler.post { lockOverlayController?.syncOverlay(state, shouldShow) }
+        val shouldShowLock = lockoutActive && !MainActivity.isForeground
+        val shouldShowWarningBanner = isTvGuard &&
+            !lockoutActive &&
+            !MainActivity.isForeground &&
+            (state.showOneMinuteWarning || state.parentBannerMessage.isNotBlank())
+        mainHandler.post {
+            lockOverlayController?.syncOverlay(state, shouldShowLock)
+            warningBannerController?.syncBanner(state, shouldShowWarningBanner)
+        }
         if (lockoutActive && !MainActivity.isForeground && !state.isParentUnlockedInApp) {
             TvPowerController.muteForLockout(this)
             val now = System.currentTimeMillis()
@@ -333,7 +345,10 @@ class WatchGuardForegroundService : Service() {
             runCatching { unregisterReceiver(screenStateReceiver) }
             screenStateReceiverRegistered = false
         }
-        mainHandler.post { lockOverlayController?.hide() }
+        mainHandler.post {
+            lockOverlayController?.hide()
+            warningBannerController?.hide()
+        }
         tvRemoteServer?.stop()
         reportWarmJob?.cancel()
         tickerJob?.cancel()

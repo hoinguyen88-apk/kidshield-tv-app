@@ -231,5 +231,63 @@ class LockPolicyEngineTest {
         assertFalse(decision.shouldBlockNetwork)
         assertFalse(decision.shouldShowLockOverlay)
         assertFalse(decision.shouldMuteAudio)
+        assertFalse(decision.shouldShowOneMinuteWarning)
+    }
+
+    @Test
+    fun `one minute warning triggers strictly in final 60 seconds for watch limit and curfew`() {
+        val d61 = LockPolicyEngine.evaluate(baseInput().copy(kidsRemainingSeconds = 61))
+        assertFalse(d61.shouldShowOneMinuteWarning)
+
+        val d60 = LockPolicyEngine.evaluate(baseInput().copy(kidsRemainingSeconds = 60))
+        assertTrue(d60.shouldShowOneMinuteWarning)
+        assertFalse(d60.shouldBlockNetwork)
+        assertFalse(d60.shouldMuteAudio)
+
+        val d1 = LockPolicyEngine.evaluate(baseInput().copy(kidsRemainingSeconds = 1))
+        assertTrue(d1.shouldShowOneMinuteWarning)
+
+        // Curfew approaching at 20:59:15 (45s left) with plenty of watch time remaining
+        val dCurfew45 = LockPolicyEngine.evaluate(
+            baseInput(nowMillis = timeOf(2026, 6, 15, 20, 59, 15)).copy(kidsRemainingSeconds = 1800)
+        )
+        assertTrue(dCurfew45.shouldShowOneMinuteWarning)
+        assertEquals(45, dCurfew45.effectiveRemainingSeconds)
+        assertFalse(dCurfew45.shouldBlockNetwork)
+
+        // Curfew at 20:58:59 (61s left) -> no warning yet
+        val dCurfew61 = LockPolicyEngine.evaluate(
+            baseInput(nowMillis = timeOf(2026, 6, 15, 20, 58, 59)).copy(kidsRemainingSeconds = 1800)
+        )
+        assertFalse(dCurfew61.shouldShowOneMinuteWarning)
+    }
+
+    @Test
+    fun `one minute warning is suppressed when locked paused standby family or uninstall authorized`() {
+        assertFalse(
+            LockPolicyEngine.evaluate(
+                baseInput().copy(kidsRemainingSeconds = 0, isKidsLockedOut = true, lockReason = LockReason.ONE_HOUR_LIMIT)
+            ).shouldShowOneMinuteWarning
+        )
+        assertFalse(
+            LockPolicyEngine.evaluate(
+                baseInput().copy(kidsRemainingSeconds = 30, isTimerPaused = true)
+            ).shouldShowOneMinuteWarning
+        )
+        assertFalse(
+            LockPolicyEngine.evaluate(
+                baseInput().copy(kidsRemainingSeconds = 30, isTvStandbyBlackout = true)
+            ).shouldShowOneMinuteWarning
+        )
+        assertFalse(
+            LockPolicyEngine.evaluate(
+                baseInput().copy(kidsRemainingSeconds = 30, activeMode = WatchMode.FAMILY)
+            ).shouldShowOneMinuteWarning
+        )
+        assertFalse(
+            LockPolicyEngine.evaluate(
+                baseInput().copy(kidsRemainingSeconds = 30, isUninstallAuthorized = true)
+            ).shouldShowOneMinuteWarning
+        )
     }
 }

@@ -206,6 +206,48 @@ internal class PhoneRemoteController(
         }
     }
 
+    fun sendParentMessageToTv(rawMessage: String, onSent: () -> Unit = {}) {
+        val remote = _state.value
+        val host = remote.connectedHost ?: run {
+            val msg = "Chưa kết nối tới TV — hãy ghép nối trước khi gửi lời nhắn."
+            setConnectionError(msg)
+            onBanner(msg)
+            return
+        }
+        val cleaned = WatchGuardRepository.sanitizeParentMessage(rawMessage)
+        if (cleaned.isEmpty()) {
+            onBanner("Vui lòng nhập nội dung lời nhắn cho bé")
+            return
+        }
+        if (remote.connectedPairToken.isBlank()) {
+            onBanner("Hãy quét QR hoặc nhập mã 6 số để ghép nối TV trước khi gửi lời nhắn")
+            return
+        }
+        scope.launch {
+            _state.update { it.copy(isConnecting = true, connectionError = null) }
+            when (
+                val res = remoteClient.sendCommand(
+                    host = host,
+                    port = remote.connectedPort,
+                    pin = "",
+                    action = RemoteCommandAction.SEND_MESSAGE,
+                    pairToken = remote.connectedPairToken,
+                    message = cleaned
+                )
+            ) {
+                is RemoteCommandResult.Success -> {
+                    _state.update { it.copy(isConnecting = false, remoteStatus = res.updatedStatus ?: it.remoteStatus, connectionError = null) }
+                    onBanner(res.message)
+                    onSent()
+                }
+                is RemoteCommandResult.Failure -> {
+                    _state.update { it.copy(isConnecting = false, connectionError = res.message) }
+                    onBanner(res.message)
+                }
+            }
+        }
+    }
+
     fun setRequirePinForPairedPhone(enabled: Boolean, onRequirePinPrompt: () -> Unit) {
         val remote = _state.value
         val host = remote.connectedHost ?: run {

@@ -668,4 +668,74 @@ class KidShieldSecurityTest {
         repo.grantNewKidsOneHourSession()
         assertFalse(repo.guardState.value.isParentUnlockedInApp)
     }
+
+    @Test
+    fun `showParentMessage sanitizes truncates expires on tv guard and ignores phone role`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        var elapsed = 10_000L
+
+        val phonePrefs = GuardPreferences(context, forceTvDeviceForTest = false)
+        val phoneRepo = WatchGuardRepository(context, phonePrefs, FakeWatchDao(), elapsedRealtimeProvider = { elapsed })
+        assertFalse(phoneRepo.showParentMessage("Xin chào bé"))
+        assertEquals("", phoneRepo.guardState.value.parentBannerMessage)
+
+        val tvPrefs = GuardPreferences(context, forceTvDeviceForTest = true).apply {
+            activeMode = WatchMode.KIDS
+            watchLimitMinutes = 60
+            kidsRemainingSeconds = 1200
+            isKidsLockedOut = false
+            lockReason = LockReason.NONE
+        }
+        val tvRepo = makeTvRepo(context, tvPrefs, elapsedClock = { elapsed })
+        assertFalse(tvRepo.showParentMessage("   \n\t  "))
+
+        val longRaw = "Con ơi   \n  đi ngủ thôi! " + "a".repeat(200)
+        assertTrue(tvRepo.showParentMessage(longRaw, durationMs = 20_000L))
+        val displayed = tvRepo.guardState.value.parentBannerMessage
+        assertFalse(displayed.contains("\n"))
+        assertTrue(displayed.startsWith("Con ơi đi ngủ thôi!"))
+        assertEquals(WatchGuardRepository.MAX_PARENT_MESSAGE_LENGTH, displayed.length)
+
+        // Still active at +19s
+        elapsed += 19_000L
+        tvRepo.onTick()
+        assertEquals(displayed, tvRepo.guardState.value.parentBannerMessage)
+
+        // Expires at +20s
+        elapsed += 1_000L
+        tvRepo.onTick()
+        assertEquals("", tvRepo.guardState.value.parentBannerMessage)
+    }
+
+    @Test
+    fun `buildTvBannerContent prioritizes parent message and distinguishes curfew warning`() {
+        val base = GuardState(
+            deviceRole = DeviceRole.TV_GUARD,
+            isTvDevice = true,
+            parentOwnerName = "Bố Hội",
+            kidsRemainingSeconds = 1200,
+            secondsUntilCurfew = 45,
+            effectiveRemainingSeconds = 45,
+            showOneMinuteWarning = true
+        )
+        val curfewBanner = com.example.ui.components.buildTvBannerContent(base)!!
+        assertFalse(curfewBanner.isParentMessage)
+        assertTrue(curfewBanner.message.contains("21:00"))
+        assertEquals("Còn 00:45", curfewBanner.countdownBadge)
+
+        val watchBanner = com.example.ui.components.buildTvBannerContent(
+            base.copy(kidsRemainingSeconds = 30, secondsUntilCurfew = 3600, effectiveRemainingSeconds = 30)
+        )!!
+        assertFalse(watchBanner.isParentMessage)
+        assertTrue(watchBanner.message.contains("hết giờ xem"))
+        assertEquals("Còn 00:30", watchBanner.countdownBadge)
+
+        val msgBanner = com.example.ui.components.buildTvBannerContent(
+            base.copy(parentBannerMessage = "Ăn cơm thôi con ơi!")
+        )!!
+        assertTrue(msgBanner.isParentMessage)
+        assertEquals("LỜI NHẮN TỪ BỐ HỘI", msgBanner.badgeLabel)
+        assertEquals("Ăn cơm thôi con ơi!", msgBanner.message)
+        assertEquals("Còn 00:45", msgBanner.countdownBadge)
+    }
 }

@@ -102,6 +102,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun connectToTv(host: String, port: Int, silentOnFailure: Boolean = false) = phoneRemoteController.connect(host, port, silentOnFailure)
     fun disconnectRemoteTv() = phoneRemoteController.disconnect()
     fun powerOffRemoteTvDirectly() = phoneRemoteController.powerOffTvDirectly()
+    fun sendParentMessageToTv(message: String, onSent: () -> Unit = {}) = phoneRemoteController.sendParentMessageToTv(message, onSent)
     fun setRemoteRequirePinForPairedPhone(enabled: Boolean) {
         phoneRemoteController.setRequirePinForPairedPhone(enabled) {
             requestPinAction(PinAction.REMOTE_DISABLE_PIN_REQUIREMENT, forcePinPrompt = true)

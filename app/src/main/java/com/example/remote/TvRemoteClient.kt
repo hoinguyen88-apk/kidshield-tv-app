@@ -366,7 +366,7 @@ class TvRemoteClient(private val context: Context) {
 
     suspend fun sendCommand(
         host: String, port: Int, pin: String, action: RemoteCommandAction,
-        pairToken: String = "", enabled: Boolean? = null
+        pairToken: String = "", enabled: Boolean? = null, message: String? = null
     ): RemoteCommandResult = withContext(Dispatchers.IO) {
         try {
             val conn = LanNetworkResolver.openLanHttpConnection(context, URL("http://$host:$port/api/command")).apply {
@@ -379,6 +379,7 @@ class TvRemoteClient(private val context: Context) {
                     put("pin", pin)
                     if (pairToken.isNotBlank()) put("pairToken", pairToken)
                     if (enabled != null) put("enabled", enabled)
+                    if (message != null) put("message", message)
                     put("action", action.name)
                 }.toString()
                 OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload); it.flush() }

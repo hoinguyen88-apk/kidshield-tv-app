@@ -209,6 +209,7 @@ class TvRemoteServer(
         val authorizedByPairToken = !repository.guardState.value.requirePinForPairedPhone && isValidPairedCaller
         val requiresPinCheck = when (action) {
             RemoteCommandAction.RESET_PIN, RemoteCommandAction.POWER_OFF_TV -> false
+            RemoteCommandAction.SEND_MESSAGE -> !isValidPairedCaller || pin.isNotEmpty()
             RemoteCommandAction.VERIFY_PIN_ONLY -> true
             RemoteCommandAction.SET_REQUIRE_PIN_FOR_PHONE -> !json.optBoolean("enabled", true) || !authorizedByPairToken || pin.isNotEmpty()
             else -> !authorizedByPairToken || pin.isNotEmpty()
@@ -227,7 +228,13 @@ class TvRemoteServer(
         }
 
         val message = executeCommandAction(action, pin, json)
-            ?: return 400 to errorJson("Không thể lưu mã PIN mới lên TV")
+            ?: return 400 to errorJson(
+                if (action == RemoteCommandAction.SEND_MESSAGE) {
+                    "Nội dung lời nhắn trống hoặc thiết bị không phải TV Trẻ em"
+                } else {
+                    "Không thể lưu mã PIN mới lên TV"
+                }
+            )
         return 200 to JSONObject().apply {
             put("ok", true)
             put("message", message)
@@ -289,6 +296,11 @@ class TvRemoteServer(
                 repository.setRequirePinForPairedPhone(wantEnabled)
                 if (wantEnabled) "Đã bật: Điện thoại phải nhập PIN 8 số khi đổi chế độ TV"
                 else "Đã tắt: Điện thoại đã ghép nối đổi chế độ 1 chạm"
+            }
+            RemoteCommandAction.SEND_MESSAGE -> {
+                val cleaned = WatchGuardRepository.sanitizeParentMessage(json.optString("message", ""))
+                if (cleaned.isEmpty() || !repository.showParentMessage(cleaned)) return null
+                "Đã gửi lời nhắn lên màn hình TV (hiển thị 20 giây)"
             }
         }
     }

@@ -12,7 +12,8 @@ enum class RemoteCommandAction {
     WAKE_TV,
     RESET_PIN,
     VERIFY_PIN_ONLY,
-    SET_REQUIRE_PIN_FOR_PHONE
+    SET_REQUIRE_PIN_FOR_PHONE,
+    SEND_MESSAGE
 }
 
 data class DiscoveredTvDevice(

@@ -1,12 +1,15 @@
 package com.example.ui.components
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -14,8 +17,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -285,3 +290,113 @@ fun TvKidsLockoutOverlay(
         }
     }
 }
+
+data class TvBannerContent(
+    val badgeLabel: String,
+    val message: String,
+    val countdownBadge: String?,
+    val isParentMessage: Boolean
+)
+
+fun buildTvBannerContent(state: GuardState): TvBannerContent? {
+    val parentMsg = state.parentBannerMessage.trim()
+    val isWarning = state.showOneMinuteWarning
+    if (parentMsg.isEmpty() && !isWarning) return null
+
+    val countdown = if (isWarning) {
+        "Còn ${formatMinutesSeconds(state.effectiveRemainingSeconds)}"
+    } else {
+        null
+    }
+
+    return if (parentMsg.isNotEmpty()) {
+        val owner = state.parentOwnerName.ifBlank { "Phụ huynh" }.uppercase()
+        TvBannerContent(
+            badgeLabel = "LỜI NHẮN TỪ $owner",
+            message = parentMsg,
+            countdownBadge = countdown,
+            isParentMessage = true
+        )
+    } else {
+        val approachingCurfew = state.secondsUntilCurfew in 1..60 &&
+            state.secondsUntilCurfew <= state.kidsRemainingSeconds
+        val msg = if (approachingCurfew) {
+            "Sắp đến 21:00 – Giờ đi ngủ! TV sẽ tự khóa sau ít giây."
+        } else {
+            "Sắp hết giờ xem TV! Chuẩn bị tắt TV nghỉ mắt nhé."
+        }
+        TvBannerContent(
+            badgeLabel = "CẢNH BÁO SẮP KHÓA",
+            message = msg,
+            countdownBadge = countdown,
+            isParentMessage = false
+        )
+    }
+}
+
+@Composable
+fun TvFloatingWarningBanner(
+    guardState: GuardState,
+    modifier: Modifier = Modifier
+) {
+    val content = buildTvBannerContent(guardState) ?: return
+    val semantic = LocalKidShieldColors.current
+    val accent = if (content.isParentMessage) Color(0xFF38BDF8) else semantic.warning
+    val pillContainer = if (content.isParentMessage) Color(0x3338BDF8) else semantic.warningContainer
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp, vertical = 16.dp),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        Surface(
+            modifier = Modifier
+                .widthIn(max = 640.dp)
+                .testTag("tv_floating_warning_banner"),
+            shape = RoundedCornerShape(18.dp),
+            color = Color(0xEE0F172A),
+            border = BorderStroke(2.dp, accent),
+            shadowElevation = 8.dp
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = if (content.isParentMessage) Icons.Default.Campaign else Icons.Default.Timer,
+                    contentDescription = if (content.isParentMessage) "Lời nhắn từ Phụ huynh" else "Cảnh báo sắp hết giờ xem",
+                    tint = accent,
+                    modifier = Modifier.size(28.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = content.badgeLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = accent
+                    )
+                    Text(
+                        text = content.message,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White
+                    )
+                }
+                if (content.countdownBadge != null) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = pillContainer
+                    ) {
+                        Text(
+                            text = content.countdownBadge,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = accent,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
